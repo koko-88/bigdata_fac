@@ -1,0 +1,26 @@
+{
+  "AGENTS.md": {
+    "mtime": 1796610198.7288575,
+    "seen": 1796610376.2943754,
+    "ast_hash": "a74c7d4997c4c5bf3635c6be64bb0af1",
+    "semantic_hash": "a74c7d4997c4c5bf3635c6be64bb0af1"
+  },
+  "BDAFinal_Project.pdf": {
+    "mtime": 1796609071.2148747,
+    "seen": 1796610376.2943835,
+    "ast_hash": "7c32db7f0e7ca26f184b45956bdde51b",
+    "semantic_hash": "7c32db7f0e7ca26f184b45956bdde51b"
+  },
+  ".serena/project.yml": {
+    "mtime": 1796624794.7403543,
+    "seen": 1796626476.5021665,
+    "ast_hash": "4105b37d3e396fd93e594199ca42b398",
+    "semantic_hash": ""
+  },
+  "tech_stack.md": {
+    "mtime": 1796626206.373698,
+    "seen": 1796626476.5021963,
+    "ast_hash": "e5a536f9559fc9c7d80b3ea83bcb65f4",
+    "semantic_hash": ""
+  }
+}

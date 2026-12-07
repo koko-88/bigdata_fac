@@ -13,7 +13,7 @@ Analyze flight delays and predict at takeoff whether a flight will arrive at lea
 | Apache Hadoop | 3.5.0 | Use HDFS for storage, YARN for scheduling, and Hadoop Streaming for Python MapReduce jobs. |
 | Apache Spark | 4.3.0 through PySpark | Use Spark SQL and DataFrames for analysis, RDDs and DataFrames for benchmarking, and MLlib for classification. |
 
-Run HDFS and YARN as a single-node cluster in Ubuntu with HDFS replication set to 1. Submit Spark jobs to YARN in client mode. Set `JAVA_HOME` to JDK 17 and `HADOOP_CONF_DIR` to the active Hadoop configuration directory. Use the virtual environment's Python for the Spark driver, executors, and Jupyter kernel.
+Run HDFS and YARN as a single-node cluster in Ubuntu with HDFS replication set to 1. Submit Spark jobs to YARN in client mode. Set `JAVA_HOME` to JDK 17 and `HADOOP_CONF_DIR` to the active Hadoop configuration directory. Use the virtual environment's Python for the Spark driver, executors, and notebooks.
 
 [Hadoop single-node setup](https://hadoop.apache.org/docs/r3.5.0/hadoop-project-dist/hadoop-common/SingleCluster.html) · [Spark on YARN](https://spark.apache.org/docs/4.3.0/running-on-yarn.html)
 
@@ -26,18 +26,80 @@ Run HDFS and YARN as a single-node cluster in Ubuntu with HDFS replication set t
 | `plotly` | 6.6.0 | Primary visualization library. Build interactive charts with Plotly Express. [PyPI](https://pypi.org/project/plotly/6.6.0/) |
 | `seaborn` | 0.13.2 | Additional statistical charts. |
 | `matplotlib` | 3.10.8 | Seaborn dependency. |
-| `jupyterlab` | 4.6.7 | Notebook execution. |
-| `ipykernel` | 7.2.0 | Jupyter kernel for the project environment. |
 
-Run the Python setup inside Ubuntu.
+Run the setup from the project root inside Ubuntu. Check the installed versions before installing anything. Set `JAVA_HOME` to the existing OpenJDK 17 installation and `HADOOP_CONF_DIR` to the active Hadoop configuration directory. Use the linked single-node guide if Hadoop needs setup. Keep the existing HDFS storage and use replication factor 1.
 
 ```bash
-python3.12 -m venv .venv
-source .venv/bin/activate
-python -m pip install 'pyspark[ml]==4.3.0' 'pandas==2.3.3' \
-    'plotly==6.6.0' 'seaborn==0.13.2' 'matplotlib==3.10.8' \
-    'jupyterlab==4.6.7' 'ipykernel==7.2.0'
-python -m ipykernel install --user --name bigdata_fac --display-name 'Python (bigdata_fac)'
+python3.12 --version
+"$JAVA_HOME/bin/java" -version
+hadoop version
+```
+
+Create `.venv` if it is absent. If it already exists, verify that it uses Python 3.12 before installing packages. `pip` reuses installed packages that satisfy the pinned requirements.
+
+```bash
+if [ ! -e .venv ]; then python3.12 -m venv .venv; fi
+.venv/bin/python -c 'import sys; sys.exit(0 if sys.version_info[:2] == (3, 12) and sys.prefix != sys.base_prefix else "Expected a Python 3.12 virtual environment")' &&
+	.venv/bin/python -m pip install 'pyspark[ml]==4.3.0' 'pandas==2.3.3' \
+		'plotly==6.6.0' 'seaborn==0.13.2' 'matplotlib==3.10.8' &&
+	.venv/bin/python -m pip check
+```
+
+### Verify the Ubuntu setup
+
+For the project VM, load the Java and Hadoop environment in each new shell. After a reboot, start the four daemons and give them time to accept connections before checking the cluster.
+
+```bash
+source "$HOME/.config/bigdata_fac/environment"
+hdfs --daemon start namenode
+hdfs --daemon start datanode
+yarn --daemon start resourcemanager
+yarn --daemon start nodemanager
+```
+
+With HDFS and YARN running, check for an `hdfs://` URI, replication factor 1, a live DataNode, and a running NodeManager.
+
+```bash
+hdfs getconf -confKey fs.defaultFS
+hdfs getconf -confKey dfs.replication
+hdfs dfsadmin -report -live
+yarn node -list -states RUNNING
+```
+
+Run this command from the project root to check Spark and the Python worker in a YARN container.
+
+```bash
+.venv/bin/python - <<'PY'
+import os
+from pathlib import Path
+import sys
+
+from pyspark.sql import SparkSession
+
+python = str(Path.cwd() / ".venv" / "bin" / "python")
+assert Path(sys.prefix) == Path(python).parent.parent
+os.environ["PYSPARK_PYTHON"] = python
+
+spark = (
+	SparkSession.builder.master("yarn")
+	.appName("bigdata_fac-setup-check")
+	.config("spark.submit.deployMode", "client")
+	.config("spark.pyspark.python", python)
+	.config("spark.yarn.submit.file.replication", "1")
+	.config("spark.yarn.am.memory", "512m")
+	.config("spark.executor.instances", "1")
+	.config("spark.executor.cores", "1")
+	.getOrCreate()
+)
+try:
+	assert spark.version == "4.3.0"
+	assert spark.sparkContext.applicationId.startswith("application_")
+	workers = spark.sparkContext.parallelize([0], 1).map(lambda _: sys.prefix).collect()
+	assert workers == [sys.prefix], (workers, sys.prefix)
+	print(spark.sparkContext.applicationId, workers[0])
+finally:
+	spark.stop()
+PY
 ```
 
 Use Python's standard library in the Hadoop Streaming scripts.
@@ -82,7 +144,7 @@ Stage the input files before timing. Check that every engine produces the same c
 2. Use carrier, airport IDs, flight day, scheduled times, distance, scheduled elapsed time, `DepDelay`, and `TaxiOut`. Build the feature pipeline with `StringIndexer`, `OneHotEncoder`, and `VectorAssembler`.
 3. Compare MLlib's `LogisticRegression` and `GBTClassifier`. Use `DepDelay >= 15` as the baseline.
 4. Fit preprocessing and models on January–February data. Use March for validation and threshold selection. Evaluate on the April holdout. Use accuracy, macro-F1, delayed-class precision and recall, and a confusion matrix. Compute macro-F1 from the per-class F1 scores.
-5. Use the project Jupyter kernel and call `spark.stop()` after Spark work is complete.
+5. Call `spark.stop()` after Spark work is complete.
 
 [Spark MLlib classification guide](https://spark.apache.org/docs/4.3.0/ml-classification-regression.html)
 
@@ -118,7 +180,7 @@ Share the VM's 6 GiB between Ubuntu, Hadoop, and the Spark JVM and Python proces
 
 ### Reproducibility
 
-Record the BTS archive names and checksums, software versions, Spark and Hadoop settings, and any random seeds. Verify the notebook, Spark driver, and workers use the project Python environment. Run the notebooks from a clean kernel and keep the cell outputs and terminal logs. [Spark on YARN](https://spark.apache.org/docs/4.3.0/running-on-yarn.html) · [Faculty project brief](./BDAFinal_Project.pdf)
+Record the BTS archive names and checksums, software versions, Spark and Hadoop settings, and any random seeds. Verify the notebook, Spark driver, and workers use the project Python environment. Start each notebook run with a fresh session and keep the cell outputs and terminal logs. [Spark on YARN](https://spark.apache.org/docs/4.3.0/running-on-yarn.html) · [Faculty project brief](./BDAFinal_Project.pdf)
 
 ### HDFS data consistency
 
