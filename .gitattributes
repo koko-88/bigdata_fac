@@ -1,2 +1,3 @@
 graphify-out/graph.json merge=graphify
 dev text eol=lf
+scripts/*.sh text eol=lf

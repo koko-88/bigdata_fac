@@ -2,92 +2,49 @@
 
 بنحلّل بيانات الرحلات الداخلية في أمريكا من يناير لأبريل ٢٠٢٤. بنستخدم بيانات يناير لمارس عشان نعرف معدلات التأخير والإلغاء حسب الشهر والساعة والمطار وشركة الطيران. بنقارن كمان سرعة أربع طرق لتنفيذ نفس عملية العد، وبندرّب نموذجين يتوقعوا وقت الإقلاع إذا كانت الرحلة هتوصل متأخرة ١٥ دقيقة أو أكتر. بيانات أبريل مخصصة للاختبار النهائي.
 
-## قبل ما تبدأ
+## شغّل المشروع
 
-نفّذ الأوامر في تيرمنال **Ubuntu 24.04 LTS**. لو جهازك عليه Windows، شغّل Ubuntu جوّه ماكينة افتراضية. التشغيل الموثّق استخدم ٤ معالجات افتراضية وذاكرة ٦ جيجابايت. هتحتاج اتصال إنترنت لتنزيل الحزم وبيانات الرحلات، ومساحة على القرص للبيانات والمخرجات.
-
-## ١. ثبّت المتطلبات ونزّل الريبو
+افتح تيرمنال **Ubuntu 24.04**. لو جهازك Windows، افتح التيرمنال جوّه ماكينة Ubuntu الافتراضية. هتحتاج Git لتنزيل الريبو واتصال إنترنت ومساحة للبيانات. التشغيل الموثّق استخدم ٤ معالجات افتراضية وذاكرة ٦ جيجابايت.
 
 ```bash
-sudo apt update
-sudo apt install git curl python3.12 python3.12-venv openjdk-17-jdk
 git clone https://github.com/koko-88/bigdata_fac.git
 cd bigdata_fac
+bash dev run
 ```
 
-نفّذ أوامر `bash dev` من فولدر `bigdata_fac` اللي فيه ملف `dev`.
+أول تشغيل بيجهّز Java وHadoop وبيئة Python ومكتباتها. بعدها بينزّل البيانات ويشغّل الأربع notebooks. لو حزم Ubuntu ناقصة، التيرمنال ممكن يطلب كلمة سر `sudo` وقت تثبيتها. علامة الاكتمال هي `Completed 4 notebooks.`
 
-## ٢. جهّز Hadoop
+### لو محتاج تشغّل خطوة لوحدها
 
-المشروع بيستخدم **Hadoop 3.5.0** على جهاز واحد. خدمة HDFS بتخزّن البيانات، وخدمة YARN بتشغّل مهام المعالجة. لو الاتنين متظبطين عندك بالإصدار المطلوب، فعّل إعدادات Java وHadoop في التيرمنال وانتقل للخطوة ٣.
+| الأمر | بيعمل إيه؟ |
+| --- | --- |
+| `bash dev hadoop` | يجهّز Hadoop 3.5.0 ويشغّل HDFS وYARN. |
+| `bash dev python` | يجهّز Python 3.12 والمكتبات وبيئة `.venv`. |
+| `bash dev setup` | يجهّز Hadoop وPython. |
+| `bash dev doctor` | يفحص الإصدارات والخدمات والبيئة الحالية. |
+| `bash dev run` | يجهّز البيئة ويشغّل المشروع بالكامل. |
 
-لتثبيت Hadoop لأول مرة على Ubuntu بمعمارية AMD64، نزّل النسخة الرسمية وفكّها. [أرشيف Hadoop 3.5.0](https://archive.apache.org/dist/hadoop/common/hadoop-3.5.0/)
+### ترتيب الريبو
 
-```bash
-mkdir -p "$HOME/opt"
-curl -fL https://archive.apache.org/dist/hadoop/common/hadoop-3.5.0/hadoop-3.5.0.tar.gz \
-  -o "$HOME/opt/hadoop-3.5.0.tar.gz"
-tar -xzf "$HOME/opt/hadoop-3.5.0.tar.gz" -C "$HOME/opt"
-
-export JAVA_HOME="/usr/lib/jvm/java-17-openjdk-amd64"
-export HADOOP_HOME="$HOME/opt/hadoop-3.5.0"
-export HADOOP_CONF_DIR="$HADOOP_HOME/etc/hadoop"
-export HADOOP_MAPRED_HOME="$HADOOP_HOME"
-export PATH="$JAVA_HOME/bin:$HADOOP_HOME/bin:$HADOOP_HOME/sbin:$PATH"
-```
-
-عرّف المتغيرات دي في التيرمنال اللي هتشغّل منه المشروع. لو عايز تفعّلها تلقائيًا مع `dev`، احفظ أوامر `export` في الملف `${XDG_CONFIG_HOME:-$HOME/.config}/bigdata_fac/environment`.
-
-في تثبيت Hadoop الجديد، حط القيم دي في ملفات الإعداد تحت `$HADOOP_CONF_DIR`. ضيف كل إعداد جوّه عنصر `<configuration>`. [دليل Apache لإعداد HDFS وYARN على جهاز واحد](https://hadoop.apache.org/docs/r3.5.0/hadoop-project-dist/hadoop-common/SingleCluster.html)
-
-| الملف | الإعداد | القيمة |
-| --- | --- | --- |
-| `core-site.xml` | `fs.defaultFS` | `hdfs://localhost:9000` |
-| `core-site.xml` | `hadoop.tmp.dir` | `${user.home}/.local/share/bigdata_fac/hadoop` |
-| `hdfs-site.xml` | `dfs.replication` | `1` |
-| `mapred-site.xml` | `mapreduce.framework.name` | `yarn` |
-| `mapred-site.xml` | `mapreduce.application.classpath` | `$HADOOP_MAPRED_HOME/share/hadoop/mapreduce/*:$HADOOP_MAPRED_HOME/share/hadoop/mapreduce/lib/*` |
-| `yarn-site.xml` | `yarn.nodemanager.aux-services` | `mapreduce_shuffle` |
-| `yarn-site.xml` | `yarn.nodemanager.env-whitelist` | `JAVA_HOME,HADOOP_COMMON_HOME,HADOOP_HDFS_HOME,HADOOP_CONF_DIR,CLASSPATH_PREPEND_DISTCACHE,HADOOP_YARN_HOME,HADOOP_HOME,PATH,LANG,TZ,HADOOP_MAPRED_HOME` |
-
-مثال لشكل الإعداد جوّه ملف XML.
-
-```xml
-<property>
-  <name>dfs.replication</name>
-  <value>1</value>
-</property>
-```
-
-هيّئ الـNameNode مرة واحدة **على تثبيت HDFS جديد فقط**. لو HDFS موجود وعليه بيانات، كمّل من الخطوة ٣ باستخدام إعداداته الحالية.
-
-```bash
-hdfs namenode -format -nonInteractive
-```
-
-## ٣. جهّز بيئة Python وشغّل المشروع
-
-شغّل الأوامر دي من فولدر الريبو. الإعداد بينشئ `.venv`، ويثبّت مكتبات Python المطلوبة بالإصدارات المحددة، ومنها PySpark 4.3.0، ويشغّل خدمات Hadoop المحلية. أمر `doctor` بيتأكد إن الإصدارات والخدمات جاهزة.
-
-```bash
-bash dev setup && bash dev doctor && bash dev run
-```
-
-المشروع بينزّل بيانات مكتب إحصاءات النقل الأمريكي (BTS) تلقائيًا ويشغّل الأربع notebooks بالترتيب. لما يخلص، هتشوف `Completed 4 notebooks.` في التيرمنال. في التشغيلات التالية يكفي `bash dev run` بعد تفعيل إعدادات البيئة.
+- `scripts/` فيه سكريبت التجهيز وكود Python والمعالجة بـHadoop Streaming.
+- `notebooks/` فيه مراحل التحميل والتحليل ومقارنة الأداء والتنبؤ.
+- `.dev/` بيتعمل محليًا وبيحفظ Hadoop وبيانات HDFS وسجلات الخدمات.
 
 ## هتلاقي النتائج فين؟
 
-كل تشغيل بيحفظ نسخ الـnotebooks بعد التنفيذ، وملف `terminal.log`، وملف `run.json` في فولدر جديد جوّه `results/`. افتح النسخ اللي جوّه فولدر التشغيل عشان تشوف الجداول والرسومات والنتائج.
+اقرأ الـnotebooks بالترتيب. كل جزء بيبدأ بالخطوة، وبعدها الكود والنتيجة. لو شغّلت المشروع تاني، `bash dev run` بيطبع فولدر النتائج جوّه `results/` وبيحفظ هناك النسخ المنفّذة من الأربع notebooks.
 
 | الـnotebook | بتعمل إيه؟ |
 | --- | --- |
-| [تحميل البيانات](01_data_ingestion.ipynb) | تنزّل البيانات وتخزّنها في HDFS. |
-| [تنظيف البيانات وتحليلها](02_data_processing_eda.ipynb) | تنظّف البيانات وتطلع جداول ورسومات التأخّر والإلغاء. |
-| [مقارنة الأداء](03_performance_benchmark.ipynb) | تقارن Pandas وHadoop MapReduce وSpark RDDs وSpark DataFrames على نفس المدخلات. |
-| [التنبؤ بتأخّر الوصول](04_machine_learning.ipynb) | تدرّب النموذجين وتقارنهم بقاعدة التنبؤ الأساسية على بيانات أبريل. |
+| [تحميل البيانات](notebooks/01_data_ingestion.ipynb) | تنزّل البيانات وتخزّنها في HDFS. |
+| [تنظيف البيانات وتحليلها](notebooks/02_data_processing_eda.ipynb) | تنظّف البيانات وتطلع جداول ورسومات التأخّر والإلغاء. |
+| [مقارنة الأداء](notebooks/03_performance_benchmark.ipynb) | تقارن Pandas وHadoop MapReduce وSpark RDDs وSpark DataFrames على نفس المدخلات. |
+| [التنبؤ بتأخّر الوصول](notebooks/04_machine_learning.ipynb) | تدرّب النموذجين وتقارنهم بقاعدة التنبؤ الأساسية على بيانات أبريل. |
 
-لو هتشغّل الـnotebooks يدويًا، افتحها بالترتيب اللي فوق باستخدام Python من بيئة `.venv` وشغّل الخلايا من فوق لتحت.
+`terminal.log` فيه خطوات التشغيل وملخص النتائج. `run.json` فيه مسارات HDFS وبصمات ملفات BTS. لو محرك وقف في المقارنة، افتح `run.log` بتاع المحاولة تحت `benchmark/`.
 
-- [تقرير المشروع](Flight_Delay_Analysis_Report.pdf) فيه التحليل ومقارنة الأداء وتقييم النموذجين.
-- [أدلة التشغيل الموثّق](flight-delay-evidence.zip) فيها نسخ الـnotebooks بعد التنفيذ والسجلات المشار ليها في التقرير.
+للتشغيل اليدوي، نفّذ `bash dev setup` وبعدين افتح الـnotebooks بالترتيب واختار kernel باسم `Python 3.12 (bigdata_fac)`.
+
+- [تقرير المشروع](Flight_Delay_Analysis_Report.pdf) فيه التحليل ومقارنة الأداء وتقييم النموذجين من التشغيل الموثّق وقت إعداد التقرير.
+- [أرشيف الأدلة](flight-delay-evidence.zip) فيه النوتبوكس والـ logs من آخر تشغيل جوّه `latest/`. تشغيل التقرير موجود في جذر الأرشيف. أوقات المقارنة ممكن تختلف بين التشغيلين.
 - [التفاصيل التقنية](tech_stack.md) فيها إعدادات التشغيل وأدوار المكتبات.

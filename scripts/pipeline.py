@@ -13,6 +13,10 @@ from tempfile import NamedTemporaryFile
 from uuid import uuid4
 
 
+SCRIPTS_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = SCRIPTS_DIR.parent
+
+
 # Dataset and run state
 BTS = "https://transtats.bts.gov"
 AIRPORT_FILE = "L_AIrport_ID.csv"
@@ -44,7 +48,7 @@ def new_run_id():
 
 
 def results_dir():
-    return Path(os.environ.get("BIGDATA_RESULTS_DIR", "results"))
+    return PROJECT_ROOT / os.environ.get("BIGDATA_RESULTS_DIR", "results")
 
 
 def load_run():
@@ -96,13 +100,14 @@ SPARK_SETTINGS = {
     "spark.executor.memory": "1g",
     "spark.driver.memory": "768m",
     "spark.sql.shuffle.partitions": "12",
+    "spark.ui.showConsoleProgress": "false",
 }
 
 
 def require_project_kernel():
-    venv = Path(".venv").resolve()
+    venv = (PROJECT_ROOT / ".venv").resolve()
     if sys.version_info[:2] != (3, 12) or Path(sys.prefix).resolve() != venv:
-        raise RuntimeError("Run from the project root with the Python 3.12 .venv kernel.")
+        raise RuntimeError("Use the project's Python 3.12 .venv kernel.")
 
 
 def spark_session(name):
@@ -143,10 +148,6 @@ def input_pair(line):
     return (airport, hour), (1, delayed)
 
 
-def add_counts(left, right):
-    return left[0] + right[0], left[1] + right[1]
-
-
 def spark_counts(engine, source, output):
     from pyspark.sql import functions as F
 
@@ -154,8 +155,9 @@ def spark_counts(engine, source, output):
     try:
         print("YARN", spark.sparkContext.applicationId, flush=True)
         if engine == "Spark RDD":
-            pairs = spark.sparkContext.textFile(source).map(input_pair).reduceByKey(add_counts)
-            pairs.map(lambda row: "\t".join(map(str, row[0] + row[1]))).saveAsTextFile(output)
+            pairs = spark.sparkContext.textFile(source).map(input_pair)
+            counts = pairs.reduceByKey(lambda left, right: (left[0] + right[0], left[1] + right[1]))
+            counts.map(lambda row: "\t".join(map(str, row[0] + row[1]))).saveAsTextFile(output)
         else:
             departures = (
                 spark.read.schema("airport_id INT, scheduled_hour INT, delayed INT")
@@ -184,34 +186,50 @@ def run_notebooks(notebook_names=NOTEBOOKS):
     from jupyter_client.kernelspec import KernelSpecManager
     from nbclient import NotebookClient
 
-    def log_cell(cell, cell_index, **_):
-        if cell.cell_type == "code":
-            print(f"  Cell {cell_index + 1} ({cell.id})", flush=True)
-
-    def log_outputs(cell, **_):
-        for output in cell.get("outputs", []):
-            if output.output_type == "stream":
-                print(output.text, end="", flush=True)
-
     directory = results_dir()
     directory.mkdir(parents=True, exist_ok=True)
-    print(f"Saving notebook outputs and run state to {directory}", flush=True)
+    print(f"Results folder: {directory}", flush=True)
     kernel_specs = KernelSpecManager(kernel_dirs=[str(Path(sys.prefix) / "share/jupyter/kernels")])
     for name in notebook_names:
-        print(f"Running {name}", flush=True)
-        notebook = nbformat.read(name, as_version=4)
+        print(f"\nRunning {name}", flush=True)
+        notebook = nbformat.read(PROJECT_ROOT / "notebooks" / name, as_version=4)
+        for cell in notebook.cells:
+            if cell.cell_type == "code":
+                cell.outputs = []
+                cell.execution_count = None
+        diagnostics = directory / name.replace(".ipynb", ".log")
+
+        def log_cell(cell, **_):
+            if cell.cell_type == "markdown" and cell.source.startswith("## "):
+                heading = cell.source.splitlines()[0].removeprefix("## ")
+                print(f"  {heading}", flush=True)
+
+        def log_outputs(cell, **_):
+            for output in cell.get("outputs", []):
+                if output.output_type == "stream" and output.name == "stdout":
+                    print(output.text, end="", flush=True)
+
         kernel = KernelManager(kernel_name="bigdata-fac", kernel_spec_manager=kernel_specs)
         client = NotebookClient(
             notebook, km=kernel, timeout=3600, on_cell_start=log_cell, on_cell_executed=log_outputs,
         )
         try:
-            client.execute(cwd=str(Path.cwd()), cleanup_kc=True)
+            client.execute(cwd=str(PROJECT_ROOT), cleanup_kc=True)
         finally:
+            with diagnostics.open("w", encoding="utf-8") as log:
+                for cell in notebook.cells:
+                    if cell.cell_type != "code":
+                        continue
+                    for output in cell.outputs[:]:
+                        if output.output_type == "stream" and output.name == "stderr":
+                            log.write(output.text)
+                            cell.outputs.remove(output)
             nbformat.write(notebook, directory / name)
+        print(f"Saved {name}", flush=True)
     print(f"Completed {len(notebook_names)} notebooks.", flush=True)
 
 
-def main():
+if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("notebooks")
@@ -227,7 +245,3 @@ def main():
         pandas_counts(args.source, args.output)
     else:
         spark_counts(args.engine, args.source, args.output)
-
-
-if __name__ == "__main__":
-    main()

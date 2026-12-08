@@ -3,6 +3,7 @@
 /.agents/
 
 /.venv/
+/.dev/
 /results/
 __pycache__/
 .ipynb_checkpoints/

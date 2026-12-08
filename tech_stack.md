@@ -13,7 +13,7 @@ Analyze flight delays and predict at takeoff whether a flight will arrive at lea
 | Apache Hadoop | 3.5.0 | Use HDFS for storage, YARN for scheduling, and Hadoop Streaming for Python MapReduce jobs. |
 | Apache Spark | 4.3.0 through PySpark | Use Spark SQL and DataFrames for analysis, RDDs and DataFrames for benchmarking, and MLlib for classification. |
 
-Run HDFS and YARN as a single-node cluster in Ubuntu with HDFS replication set to 1. Submit Spark jobs to YARN in client mode. Set `JAVA_HOME` to JDK 17 and `HADOOP_CONF_DIR` to the active Hadoop configuration directory. Use the virtual environment's Python for the Spark driver, executors, and notebooks.
+Run HDFS and YARN as a single-node cluster in Ubuntu with HDFS replication set to 1. Submit Spark jobs to YARN in client mode. The launcher keeps installation and runtime state under `.dev/`. It uses existing Hadoop settings when `HADOOP_CONF_DIR` is set. The driver, executors, and notebooks use the launcher’s Python environment.
 
 [Hadoop single-node setup](https://hadoop.apache.org/docs/r3.5.0/hadoop-project-dist/hadoop-common/SingleCluster.html) · [Spark on YARN](https://spark.apache.org/docs/4.3.0/running-on-yarn.html)
 
@@ -27,80 +27,7 @@ Run HDFS and YARN as a single-node cluster in Ubuntu with HDFS replication set t
 | `seaborn` | 0.13.2 | Additional statistical charts. |
 | `matplotlib` | 3.10.8 | Seaborn dependency. |
 
-Run the setup from the project root inside Ubuntu. Check the installed versions before installing anything. Set `JAVA_HOME` to the existing OpenJDK 17 installation and `HADOOP_CONF_DIR` to the active Hadoop configuration directory. Use the linked single-node guide if Hadoop needs setup. Keep the existing HDFS storage and use replication factor 1.
-
-```bash
-python3.12 --version
-"$JAVA_HOME/bin/java" -version
-hadoop version
-```
-
-Create `.venv` if it is absent. If it already exists, verify that it uses Python 3.12 before installing packages. `pip` reuses installed packages that satisfy the pinned requirements.
-
-```bash
-if [ ! -e .venv ]; then python3.12 -m venv .venv; fi
-.venv/bin/python -c 'import sys; sys.exit(0 if sys.version_info[:2] == (3, 12) and sys.prefix != sys.base_prefix else "Expected a Python 3.12 virtual environment")' &&
-	.venv/bin/python -m pip install 'pyspark[ml]==4.3.0' 'pandas==2.3.3' \
-		'plotly==6.6.0' 'seaborn==0.13.2' 'matplotlib==3.10.8' &&
-	.venv/bin/python -m pip check
-```
-
-### Verify the Ubuntu setup
-
-For the project VM, load the Java and Hadoop environment in each new shell. After a reboot, start the four daemons and give them time to accept connections before checking the cluster.
-
-```bash
-source "$HOME/.config/bigdata_fac/environment"
-hdfs --daemon start namenode
-hdfs --daemon start datanode
-yarn --daemon start resourcemanager
-yarn --daemon start nodemanager
-```
-
-With HDFS and YARN running, check for an `hdfs://` URI, replication factor 1, a live DataNode, and a running NodeManager.
-
-```bash
-hdfs getconf -confKey fs.defaultFS
-hdfs getconf -confKey dfs.replication
-hdfs dfsadmin -report -live
-yarn node -list -states RUNNING
-```
-
-Run this command from the project root to check Spark and the Python worker in a YARN container.
-
-```bash
-.venv/bin/python - <<'PY'
-import os
-from pathlib import Path
-import sys
-
-from pyspark.sql import SparkSession
-
-python = str(Path.cwd() / ".venv" / "bin" / "python")
-assert Path(sys.prefix) == Path(python).parent.parent
-os.environ["PYSPARK_PYTHON"] = python
-
-spark = (
-	SparkSession.builder.master("yarn")
-	.appName("bigdata_fac-setup-check")
-	.config("spark.submit.deployMode", "client")
-	.config("spark.pyspark.python", python)
-	.config("spark.yarn.submit.file.replication", "1")
-	.config("spark.yarn.am.memory", "512m")
-	.config("spark.executor.instances", "1")
-	.config("spark.executor.cores", "1")
-	.getOrCreate()
-)
-try:
-	assert spark.version == "4.3.0"
-	assert spark.sparkContext.applicationId.startswith("application_")
-	workers = spark.sparkContext.parallelize([0], 1).map(lambda _: sys.prefix).collect()
-	assert workers == [sys.prefix], (workers, sys.prefix)
-	print(spark.sparkContext.applicationId, workers[0])
-finally:
-	spark.stop()
-PY
-```
+Use `bash dev setup` to prepare Hadoop and Python, and `bash dev doctor` to check the setup. The [project README](README.md) lists the commands.
 
 Use Python's standard library in the Hadoop Streaming scripts.
 
@@ -123,7 +50,7 @@ Store the dataset under `/user/<ubuntu-user>/bigdata_fac/bts/` in HDFS.
 1. Read the monthly CSVs with a PySpark DataFrame and an explicit schema. Check duplicate records, missing keys and labels, schedule times, delay flags, and extreme values.
 2. Derive the local scheduled departure and arrival hours from `CRSDepTime` and `CRSArrTime`. Map `2400` to hour zero. Keep cancellation and diversion flags for analysis.
 3. Left-join the airport lookup on `OriginAirportID`. Write the cleaned data to Parquet.
-4. Use Spark SQL to aggregate delay and cancellation data by month, local departure hour, airport, and carrier. Visualize the aggregates with Plotly Express.
+4. Run the same Spark SQL query by month, local departure hour, airport, and carrier. Plot the rates with Plotly and show the flight counts used to interpret them.
 
 ## Performance benchmark
 
@@ -132,11 +59,11 @@ Use one task for all four implementations. Group eligible departures by origin a
 | Engine | Implementation |
 | --- | --- |
 | Pandas | Read a byte-identical local copy of the TSV and aggregate with `groupby`. |
-| Hadoop Streaming MapReduce | Read the TSV from HDFS. Use `mapper.py` to emit count pairs and `reducer.py` to sum them by key. Use the same addition for the combiner. |
+| Hadoop Streaming MapReduce | Read the TSV from HDFS. Use `scripts/mapper.py` to emit count pairs and `scripts/reducer.py` to sum them by key. Use the same addition for the combiner. |
 | PySpark RDDs | Read the TSV from HDFS and aggregate pairs with `reduceByKey`. |
 | PySpark DataFrames | Read the TSV from HDFS and aggregate with `groupBy` and `agg`. Use Spark SQL for an equivalent query if needed. |
 
-Stage the input files before timing. Check that every engine produces the same counts for every key. Measure complete runs through materialized output on the same VM and repeat with fixed input sizes where feasible. [Hadoop Streaming](https://hadoop.apache.org/docs/r3.5.0/hadoop-streaming/HadoopStreaming.html)
+Time January alone and January through March. Run each input twice and rotate the engine order in the second trial. Warm each engine's input before timing. The timer starts when the process launches and ends when the process returns with its output written. Compare both counts for every airport and hour before reporting the times. [Hadoop Streaming](https://hadoop.apache.org/docs/r3.5.0/hadoop-streaming/HadoopStreaming.html)
 
 ## Machine learning with MLlib
 
@@ -166,10 +93,6 @@ Check each CSV header against the schema and validate binary flag values. Count 
 
 Use scheduled flights as the denominator for cancellation rates and eligible flights with known delays for delay rates. Show group sizes so rates based on few flights are visible. Link each insight and recommendation to its supporting aggregate and state the period it covers. [Faculty project brief](./BDAFinal_Project.pdf)
 
-### Benchmark fairness
-
-Match departure and delay counts for every airport and hour across all four engines before comparing times. Time each run from launch after input staging until the output is written. Repeat under the same VM and cache conditions. Document the input sizes, any shared samples, and where each engine reads and writes. [Faculty project brief](./BDAFinal_Project.pdf) · [Spark lazy execution](https://spark.apache.org/docs/4.3.0/rdd-programming-guide.html#rdd-operations)
-
 ### Hadoop Streaming keys
 
 Verify that two hours at the same airport produce two distinct keys. Streaming splits mapper output at the first tab by default. Make the combiner sum both counts and preserve the mapper's output format. [Hadoop Streaming](https://hadoop.apache.org/docs/r3.5.0/hadoop-streaming/HadoopStreaming.html)
@@ -180,7 +103,7 @@ Share the VM's 6 GiB between Ubuntu, Hadoop, and the Spark JVM and Python proces
 
 ### Reproducibility
 
-Record the BTS archive names and checksums, software versions, Spark and Hadoop settings, and any random seeds. Verify the notebook, Spark driver, and workers use the project Python environment. Start each notebook run with a fresh session and keep the cell outputs and terminal logs. [Spark on YARN](https://spark.apache.org/docs/4.3.0/running-on-yarn.html) · [Faculty project brief](./BDAFinal_Project.pdf)
+Use `bash dev doctor` for the runtime versions and cluster health. Each run keeps the HDFS paths and BTS checksums in `run.json`. Each notebook gets a fresh kernel and saves its results below the code that produced them. `terminal.log` records the steps and summaries. The notebook `.log` files and the benchmark `run.log` files retain the engine diagnostics. [Spark on YARN](https://spark.apache.org/docs/4.3.0/running-on-yarn.html) · [Faculty project brief](./BDAFinal_Project.pdf)
 
 ### HDFS data consistency
 
