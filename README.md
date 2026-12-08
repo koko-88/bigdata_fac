@@ -1,31 +1,93 @@
-# Flight delay analysis
+# تحليل تأخّر الرحلات والتنبؤ بيه
 
-Study BTS on-time flights for January through April 2024. Predict whether a flight arrives at least 15 minutes late.
+بنحلّل بيانات الرحلات الداخلية في أمريكا من يناير لأبريل ٢٠٢٤. بنستخدم بيانات يناير لمارس عشان نعرف معدلات التأخير والإلغاء حسب الشهر والساعة والمطار وشركة الطيران. بنقارن كمان سرعة أربع طرق لتنفيذ نفس عملية العد، وبندرّب نموذجين يتوقعوا وقت الإقلاع إذا كانت الرحلة هتوصل متأخرة ١٥ دقيقة أو أكتر. بيانات أبريل مخصصة للاختبار النهائي.
 
-The Ubuntu VM setup is in [tech_stack.md](tech_stack.md).
+## قبل ما تبدأ
 
-## Run the notebooks
+نفّذ الأوامر في تيرمنال **Ubuntu 24.04 LTS**. لو جهازك عليه Windows، شغّل Ubuntu جوّه ماكينة افتراضية. التشغيل الموثّق استخدم ٤ معالجات افتراضية وذاكرة ٦ جيجابايت. هتحتاج اتصال إنترنت لتنزيل الحزم وبيانات الرحلات، ومساحة على القرص للبيانات والمخرجات.
 
-Open each file from the project root with the Python 3.12 `.venv` kernel. Run the files in this order. Run the cells from top to bottom.
+## ١. ثبّت المتطلبات ونزّل الريبو
 
-1. `01_data_ingestion.ipynb` downloads the BTS files and stores them on HDFS. It writes `results/run.json`.
-2. `02_data_processing_eda.ipynb` cleans the flights, writes Parquet, aggregates January through March, and draws the charts.
-3. `03_performance_benchmark.ipynb` times the same airport-and-hour counts in Pandas, Hadoop Streaming, Spark RDDs, and Spark DataFrames.
-4. `04_machine_learning.ipynb` fits two MLlib classifiers and scores April.
+```bash
+sudo apt update
+sudo apt install git curl python3.12 python3.12-venv openjdk-17-jdk
+git clone https://github.com/koko-88/bigdata_fac.git
+cd bigdata_fac
+```
 
-Save `03_performance_benchmark.ipynb` before you run the timing cell if you changed the engine cell. That cell starts a new Python process from the saved notebook.
+نفّذ أوامر `bash dev` من فولدر `bigdata_fac` اللي فيه ملف `dev`.
 
-## Hadoop Streaming scripts
+## ٢. جهّز Hadoop
 
-`mapper.py` reads one departure and emits `airport:hour`, one departure, and the delay flag. `reducer.py` sums both counts for each key. Hadoop Streaming uses `reducer.py` as the combiner and as the reducer.
+المشروع بيستخدم **Hadoop 3.5.0** على جهاز واحد. خدمة HDFS بتخزّن البيانات، وخدمة YARN بتشغّل مهام المعالجة. لو الاتنين متظبطين عندك بالإصدار المطلوب، فعّل إعدادات Java وHadoop في التيرمنال وانتقل للخطوة ٣.
 
-## Last completed run
+لتثبيت Hadoop لأول مرة على Ubuntu بمعمارية AMD64، نزّل النسخة الرسمية وفكّها. [أرشيف Hadoop 3.5.0](https://archive.apache.org/dist/hadoop/common/hadoop-3.5.0/)
 
-The pipeline last finished on this VM on 7 December 2026, from the single notebook that these four files replace.
+```bash
+mkdir -p "$HOME/opt"
+curl -fL https://archive.apache.org/dist/hadoop/common/hadoop-3.5.0/hadoop-3.5.0.tar.gz \
+  -o "$HOME/opt/hadoop-3.5.0.tar.gz"
+tar -xzf "$HOME/opt/hadoop-3.5.0.tar.gz" -C "$HOME/opt"
 
-- The January median was 4.09 seconds, in Pandas.
-- The January through March median was 1.39 seconds, in Pandas.
-- April macro-F1 for logistic regression was 0.9118, which is 0.0391 above the departure-delay baseline.
-- Gradient-boosted trees were 0.0293 above that baseline.
+export JAVA_HOME="/usr/lib/jvm/java-17-openjdk-amd64"
+export HADOOP_HOME="$HOME/opt/hadoop-3.5.0"
+export HADOOP_CONF_DIR="$HADOOP_HOME/etc/hadoop"
+export HADOOP_MAPRED_HOME="$HADOOP_HOME"
+export PATH="$JAVA_HOME/bin:$HADOOP_HOME/bin:$HADOOP_HOME/sbin:$PATH"
+```
 
-Run the four notebooks to replace these figures and to store the new outputs in the notebooks.
+عرّف المتغيرات دي في التيرمنال اللي هتشغّل منه المشروع. لو عايز تفعّلها تلقائيًا مع `dev`، احفظ أوامر `export` في الملف `${XDG_CONFIG_HOME:-$HOME/.config}/bigdata_fac/environment`.
+
+في تثبيت Hadoop الجديد، حط القيم دي في ملفات الإعداد تحت `$HADOOP_CONF_DIR`. ضيف كل إعداد جوّه عنصر `<configuration>`. [دليل Apache لإعداد HDFS وYARN على جهاز واحد](https://hadoop.apache.org/docs/r3.5.0/hadoop-project-dist/hadoop-common/SingleCluster.html)
+
+| الملف | الإعداد | القيمة |
+| --- | --- | --- |
+| `core-site.xml` | `fs.defaultFS` | `hdfs://localhost:9000` |
+| `core-site.xml` | `hadoop.tmp.dir` | `${user.home}/.local/share/bigdata_fac/hadoop` |
+| `hdfs-site.xml` | `dfs.replication` | `1` |
+| `mapred-site.xml` | `mapreduce.framework.name` | `yarn` |
+| `mapred-site.xml` | `mapreduce.application.classpath` | `$HADOOP_MAPRED_HOME/share/hadoop/mapreduce/*:$HADOOP_MAPRED_HOME/share/hadoop/mapreduce/lib/*` |
+| `yarn-site.xml` | `yarn.nodemanager.aux-services` | `mapreduce_shuffle` |
+| `yarn-site.xml` | `yarn.nodemanager.env-whitelist` | `JAVA_HOME,HADOOP_COMMON_HOME,HADOOP_HDFS_HOME,HADOOP_CONF_DIR,CLASSPATH_PREPEND_DISTCACHE,HADOOP_YARN_HOME,HADOOP_HOME,PATH,LANG,TZ,HADOOP_MAPRED_HOME` |
+
+مثال لشكل الإعداد جوّه ملف XML.
+
+```xml
+<property>
+  <name>dfs.replication</name>
+  <value>1</value>
+</property>
+```
+
+هيّئ الـNameNode مرة واحدة **على تثبيت HDFS جديد فقط**. لو HDFS موجود وعليه بيانات، كمّل من الخطوة ٣ باستخدام إعداداته الحالية.
+
+```bash
+hdfs namenode -format -nonInteractive
+```
+
+## ٣. جهّز بيئة Python وشغّل المشروع
+
+شغّل الأوامر دي من فولدر الريبو. الإعداد بينشئ `.venv`، ويثبّت مكتبات Python المطلوبة بالإصدارات المحددة، ومنها PySpark 4.3.0، ويشغّل خدمات Hadoop المحلية. أمر `doctor` بيتأكد إن الإصدارات والخدمات جاهزة.
+
+```bash
+bash dev setup && bash dev doctor && bash dev run
+```
+
+المشروع بينزّل بيانات مكتب إحصاءات النقل الأمريكي (BTS) تلقائيًا ويشغّل الأربع notebooks بالترتيب. لما يخلص، هتشوف `Completed 4 notebooks.` في التيرمنال. في التشغيلات التالية يكفي `bash dev run` بعد تفعيل إعدادات البيئة.
+
+## هتلاقي النتائج فين؟
+
+كل تشغيل بيحفظ نسخ الـnotebooks بعد التنفيذ، وملف `terminal.log`، وملف `run.json` في فولدر جديد جوّه `results/`. افتح النسخ اللي جوّه فولدر التشغيل عشان تشوف الجداول والرسومات والنتائج.
+
+| الـnotebook | بتعمل إيه؟ |
+| --- | --- |
+| [تحميل البيانات](01_data_ingestion.ipynb) | تنزّل البيانات وتخزّنها في HDFS. |
+| [تنظيف البيانات وتحليلها](02_data_processing_eda.ipynb) | تنظّف البيانات وتطلع جداول ورسومات التأخّر والإلغاء. |
+| [مقارنة الأداء](03_performance_benchmark.ipynb) | تقارن Pandas وHadoop MapReduce وSpark RDDs وSpark DataFrames على نفس المدخلات. |
+| [التنبؤ بتأخّر الوصول](04_machine_learning.ipynb) | تدرّب النموذجين وتقارنهم بقاعدة التنبؤ الأساسية على بيانات أبريل. |
+
+لو هتشغّل الـnotebooks يدويًا، افتحها بالترتيب اللي فوق باستخدام Python من بيئة `.venv` وشغّل الخلايا من فوق لتحت.
+
+- [تقرير المشروع](Flight_Delay_Analysis_Report.pdf) فيه التحليل ومقارنة الأداء وتقييم النموذجين.
+- [أدلة التشغيل الموثّق](flight-delay-evidence.zip) فيها نسخ الـnotebooks بعد التنفيذ والسجلات المشار ليها في التقرير.
+- [التفاصيل التقنية](tech_stack.md) فيها إعدادات التشغيل وأدوار المكتبات.
