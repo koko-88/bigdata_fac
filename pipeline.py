@@ -1,0 +1,233 @@
+"""Shared runtime for the four notebooks and their benchmark processes."""
+
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import sys
+from datetime import datetime, timezone
+from getpass import getuser
+from pathlib import Path, PurePosixPath
+from tempfile import NamedTemporaryFile
+from uuid import uuid4
+
+
+# Dataset and run state
+BTS = "https://transtats.bts.gov"
+AIRPORT_FILE = "L_AIrport_ID.csv"
+MONTHS = (1, 2, 3, 4)
+HEADER = """
+Year Quarter Month DayofMonth DayOfWeek FlightDate Reporting_Airline DOT_ID_Reporting_Airline
+IATA_CODE_Reporting_Airline Tail_Number Flight_Number_Reporting_Airline OriginAirportID OriginAirportSeqID
+OriginCityMarketID Origin OriginCityName OriginState OriginStateFips OriginStateName OriginWac DestAirportID
+DestAirportSeqID DestCityMarketID Dest DestCityName DestState DestStateFips DestStateName DestWac
+CRSDepTime DepTime DepDelay DepDelayMinutes DepDel15 DepartureDelayGroups DepTimeBlk TaxiOut WheelsOff WheelsOn
+TaxiIn CRSArrTime ArrTime ArrDelay ArrDelayMinutes ArrDel15 ArrivalDelayGroups ArrTimeBlk Cancelled CancellationCode
+Diverted CRSElapsedTime ActualElapsedTime AirTime Flights Distance DistanceGroup CarrierDelay WeatherDelay NASDelay
+SecurityDelay LateAircraftDelay FirstDepTime TotalAddGTime LongestAddGTime DivAirportLandings DivReachedDest
+DivActualElapsedTime DivArrDelay DivDistance Div1Airport Div1AirportID Div1AirportSeqID Div1WheelsOn Div1TotalGTime
+Div1LongestGTime Div1WheelsOff Div1TailNum Div2Airport Div2AirportID Div2AirportSeqID Div2WheelsOn Div2TotalGTime
+Div2LongestGTime Div2WheelsOff Div2TailNum Div3Airport Div3AirportID Div3AirportSeqID Div3WheelsOn Div3TotalGTime
+Div3LongestGTime Div3WheelsOff Div3TailNum Div4Airport Div4AirportID Div4AirportSeqID Div4WheelsOn Div4TotalGTime
+Div4LongestGTime Div4WheelsOff Div4TailNum Div5Airport Div5AirportID Div5AirportSeqID Div5WheelsOn Div5TotalGTime
+Div5LongestGTime Div5WheelsOff Div5TailNum
+""".split() + [""]
+
+
+def csv_name(month):
+    return f"On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2024_{month}.csv"
+
+
+def new_run_id():
+    return f"{datetime.now(timezone.utc):%Y%m%dT%H%M%S}-{uuid4().hex[:8]}"
+
+
+def results_dir():
+    return Path(os.environ.get("BIGDATA_RESULTS_DIR", "results"))
+
+
+def load_run():
+    return json.loads((results_dir() / "run.json").read_text(encoding="utf-8"))
+
+
+def save_run(record):
+    directory = results_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as target:
+        temporary = Path(target.name)
+        json.dump(record, target, indent=2)
+    temporary.replace(directory / "run.json")
+
+
+# HDFS
+def hdfs_root():
+    uri = subprocess.check_output(["hdfs", "getconf", "-confKey", "fs.defaultFS"], text=True).strip()
+    if not uri.startswith("hdfs://"):
+        raise ValueError(f"Expected HDFS, found {uri}")
+    directory = os.environ.get("BIGDATA_HDFS_ROOT", f"/user/{getuser()}/bigdata_fac/bts")
+    path = PurePosixPath(directory)
+    if not path.is_absolute() or ".." in path.parts or not directory.strip("/"):
+        raise ValueError("BIGDATA_HDFS_ROOT must be an absolute HDFS directory below /")
+    return f"{uri.rstrip('/')}/{str(path).lstrip('/')}"
+
+
+def file_hash(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def hdfs_hash(path):
+    with subprocess.Popen(["hdfs", "dfs", "-cat", path], stdout=subprocess.PIPE) as process:
+        digest = hashlib.file_digest(process.stdout, "sha256").hexdigest()
+        if process.wait():
+            raise RuntimeError(f"Could not read {path} from HDFS")
+    return digest
+
+
+# Project Python and Spark on YARN
+SPARK_SETTINGS = {
+    "spark.submit.deployMode": "client",
+    "spark.yarn.submit.file.replication": "1",
+    "spark.yarn.am.memory": "512m",
+    "spark.dynamicAllocation.enabled": "false",
+    "spark.executor.instances": "1",
+    "spark.executor.cores": "2",
+    "spark.executor.memory": "1g",
+    "spark.driver.memory": "768m",
+    "spark.sql.shuffle.partitions": "12",
+}
+
+
+def require_project_kernel():
+    venv = Path(".venv").resolve()
+    if sys.version_info[:2] != (3, 12) or Path(sys.prefix).resolve() != venv:
+        raise RuntimeError("Run from the project root with the Python 3.12 .venv kernel.")
+
+
+def spark_session(name):
+    from pyspark.sql import SparkSession
+
+    os.environ["PYSPARK_PYTHON"] = sys.executable
+    spark = (
+        SparkSession.builder.master("yarn").appName(name)
+        .config(map={**SPARK_SETTINGS, "spark.pyspark.python": sys.executable})
+        .getOrCreate()
+    )
+    if not spark.sparkContext.applicationId.startswith("application_"):
+        spark.stop()
+        raise RuntimeError("Spark did not start a YARN application")
+    return spark
+
+
+# Benchmark subprocesses
+BENCHMARK_KEYS = ["airport_id", "scheduled_hour"]
+BENCHMARK_COLUMNS = [*BENCHMARK_KEYS, "departures", "delayed"]
+
+
+def pandas_counts(source, output):
+    import pandas as pd
+
+    rows = pd.read_csv(
+        source, sep="\t", header=None, names=[*BENCHMARK_KEYS, "delayed"],
+        dtype={"airport_id": "int32", "scheduled_hour": "int8", "delayed": "int8"},
+    )
+    counts = rows.groupby(BENCHMARK_KEYS, as_index=False).agg(
+        departures=("delayed", "size"), delayed=("delayed", "sum"),
+    )
+    counts.to_csv(output, sep="\t", index=False, header=False)
+
+
+def input_pair(line):
+    airport, hour, delayed = map(int, line.split("\t"))
+    return (airport, hour), (1, delayed)
+
+
+def add_counts(left, right):
+    return left[0] + right[0], left[1] + right[1]
+
+
+def spark_counts(engine, source, output):
+    from pyspark.sql import functions as F
+
+    spark = spark_session(f"bigdata_fac-{engine}")
+    try:
+        print("YARN", spark.sparkContext.applicationId, flush=True)
+        if engine == "Spark RDD":
+            pairs = spark.sparkContext.textFile(source).map(input_pair).reduceByKey(add_counts)
+            pairs.map(lambda row: "\t".join(map(str, row[0] + row[1]))).saveAsTextFile(output)
+        else:
+            departures = (
+                spark.read.schema("airport_id INT, scheduled_hour INT, delayed INT")
+                .option("sep", "\t").option("mode", "FAILFAST").csv(source)
+            )
+            counts = departures.groupBy(*BENCHMARK_KEYS).agg(
+                F.count("*").alias("departures"), F.sum("delayed").alias("delayed"),
+            )
+            counts.select(*BENCHMARK_COLUMNS).write.option("sep", "\t").csv(output)
+    finally:
+        spark.stop()
+
+
+# Notebook execution
+NOTEBOOKS = (
+    "01_data_ingestion.ipynb",
+    "02_data_processing_eda.ipynb",
+    "03_performance_benchmark.ipynb",
+    "04_machine_learning.ipynb",
+)
+
+
+def run_notebooks(notebook_names=NOTEBOOKS):
+    import nbformat
+    from jupyter_client import KernelManager
+    from jupyter_client.kernelspec import KernelSpecManager
+    from nbclient import NotebookClient
+
+    def log_cell(cell, cell_index, **_):
+        if cell.cell_type == "code":
+            print(f"  Cell {cell_index + 1} ({cell.id})", flush=True)
+
+    def log_outputs(cell, **_):
+        for output in cell.get("outputs", []):
+            if output.output_type == "stream":
+                print(output.text, end="", flush=True)
+
+    directory = results_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    print(f"Saving notebook outputs and run state to {directory}", flush=True)
+    kernel_specs = KernelSpecManager(kernel_dirs=[str(Path(sys.prefix) / "share/jupyter/kernels")])
+    for name in notebook_names:
+        print(f"Running {name}", flush=True)
+        notebook = nbformat.read(name, as_version=4)
+        kernel = KernelManager(kernel_name="bigdata-fac", kernel_spec_manager=kernel_specs)
+        client = NotebookClient(
+            notebook, km=kernel, timeout=3600, on_cell_start=log_cell, on_cell_executed=log_outputs,
+        )
+        try:
+            client.execute(cwd=str(Path.cwd()), cleanup_kc=True)
+        finally:
+            nbformat.write(notebook, directory / name)
+    print(f"Completed {len(notebook_names)} notebooks.", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("notebooks")
+    benchmark = commands.add_parser("benchmark")
+    benchmark.add_argument("engine", choices=("Pandas", "Spark RDD", "Spark DataFrame"))
+    benchmark.add_argument("source")
+    benchmark.add_argument("output")
+    args = parser.parse_args()
+    require_project_kernel()
+    if args.command == "notebooks":
+        run_notebooks()
+    elif args.engine == "Pandas":
+        pandas_counts(args.source, args.output)
+    else:
+        spark_counts(args.engine, args.source, args.output)
+
+
+if __name__ == "__main__":
+    main()

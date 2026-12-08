@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+set -e -o pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+
+usage() {
+    cat <<'EOF'
+Usage: bash dev [setup | doctor | run]
+
+Run inside the Ubuntu project VM with OpenJDK 17 and Hadoop 3.5.0
+configured for single-node HDFS and YARN. See tech_stack.md for the VM.
+
+  setup   Create the Python 3.12 environment and start the project cluster.
+  doctor  Check the environment and the running cluster without changing them.
+  run     Set up and run all four notebooks in order. This is the default.
+
+Each run preserves executed notebooks and terminal logs in a new results folder.
+EOF
+}
+
+case "${1:-run}" in
+    -h|--help) usage; exit 0 ;;
+    setup|doctor|run) action=${1:-run} ;;
+    *) usage >&2; exit 2 ;;
+esac
+if (( $# > 1 )); then usage >&2; exit 2; fi
+
+fail() {
+    printf '%s\n' "$*" >&2
+    exit 1
+}
+
+environment="${XDG_CONFIG_HOME:-$HOME/.config}/bigdata_fac/environment"
+if [[ -r "$environment" ]]; then
+    source "$environment"
+fi
+set -u
+export PYTHONDONTWRITEBYTECODE=1
+export PATH="$PWD/.venv/bin:$PATH"
+python="$PWD/.venv/bin/python"
+packages=(
+    'pyspark[ml]==4.3.0' 'pandas==2.3.3' 'plotly==6.6.0'
+    'seaborn==0.13.2' 'matplotlib==3.10.8' 'nbclient==0.11.0' 'ipykernel==7.4.0'
+)
+
+check_system() {
+    [[ -n "${JAVA_HOME:-}" && -x "$JAVA_HOME/bin/java" ]] ||
+        fail "Set JAVA_HOME to OpenJDK 17 as shown in tech_stack.md."
+    "$JAVA_HOME/bin/java" -version 2>&1 | grep -E '^openjdk version "17[."]' ||
+        fail "Expected OpenJDK 17."
+    [[ -n "${HADOOP_CONF_DIR:-}" && -f "$HADOOP_CONF_DIR/core-site.xml" ]] ||
+        fail "Set HADOOP_CONF_DIR to the configured single-node Hadoop installation."
+    for tool in hadoop hdfs yarn mapred; do
+        command -v "$tool" >/dev/null || fail "$tool is missing from PATH."
+    done
+    local version
+    version=$(hadoop version) || fail "Could not run Hadoop."
+    [[ "${version%%$'\n'*}" == "Hadoop 3.5.0" ]] || fail "Expected Hadoop 3.5.0."
+    printf '%s\n' "${version%%$'\n'*}"
+    local uri
+    uri=$(hdfs getconf -confKey fs.defaultFS)
+    [[ "$uri" == hdfs://* ]] || fail "Expected an HDFS cluster, found $uri."
+    [[ "$(hdfs getconf -confKey dfs.replication)" == 1 ]] || fail "Expected HDFS replication factor 1."
+    printf 'HDFS %s, replication 1\n' "$uri"
+}
+
+check_python() {
+    [[ -x "$python" ]] || fail "Missing project environment. Run bash dev setup."
+    "$python" -c 'from pipeline import require_project_kernel; require_project_kernel()'
+    "$python" --version
+}
+
+check_packages() {
+    "$python" - "${packages[@]}" <<'PY'
+import sys
+from importlib.metadata import version
+
+for requirement in sys.argv[1:]:
+    distribution, expected = requirement.split("==")
+    name = distribution.split("[")[0]
+    actual = version(name)
+    if actual != expected:
+        sys.exit(f"Expected {name} {expected}, found {actual}. Run bash dev setup.")
+    print(f"{name} {actual}")
+PY
+    "$python" -m pip check
+}
+
+cluster_status() {
+    local safe_mode nodes datanodes
+    safe_mode=$(timeout 12 hdfs dfsadmin -safemode get 2>&1) || return 1
+    [[ "$safe_mode" == *"Safe mode is OFF"* ]] || return 1
+    datanodes=$(timeout 12 hdfs dfsadmin -report -live 2>&1) || return 1
+    [[ "$datanodes" =~ Live\ datanodes\ \([1-9][0-9]*\) ]] || return 1
+    nodes=$(timeout 12 yarn node -list -states RUNNING 2>&1) || return 1
+    [[ "$nodes" =~ Total\ Nodes:[[:space:]]*[1-9] ]] || return 1
+    printf '%s\n' "$safe_mode"
+    printf '%s\n' "$datanodes" | grep 'Live datanodes'
+    printf '%s\n' "$nodes" | grep 'Total Nodes:'
+}
+
+start_daemon() {
+    local status
+    # Hadoop 3.5.0 can return zero when a daemon is stopped.
+    if status=$("$1" --daemon status "$2") && [[ "$status" == "$2 is running as process "* ]]; then
+        return
+    fi
+    "$1" --daemon start "$2"
+}
+
+setup() {
+    if [[ ! -e .venv ]]; then
+        python3.12 -m venv .venv ||
+            fail "Install Python 3.12 with its venv module in the Ubuntu VM."
+    fi
+    check_python
+    "$python" -m pip install --disable-pip-version-check "${packages[@]}"
+    check_packages
+    "$python" -m ipykernel install --sys-prefix --name bigdata-fac --display-name 'Python 3.12 (bigdata_fac)'
+
+    start_daemon hdfs namenode
+    start_daemon hdfs datanode
+    start_daemon yarn resourcemanager
+    start_daemon yarn nodemanager
+    local deadline=$((SECONDS + 120))
+    until cluster_status; do
+        (( SECONDS < deadline )) || fail "HDFS or YARN is still unavailable. Check the daemon logs."
+        sleep 3
+    done
+}
+
+check_system
+if [[ "$action" == doctor ]]; then
+    check_python
+    check_packages
+    cluster_status || fail "HDFS or YARN is unavailable. Run bash dev setup or check the daemon logs."
+    "$python" -c 'from pipeline import hdfs_root; print(f"Project input root {hdfs_root()}")'
+    exit 0
+fi
+
+setup
+if [[ "$action" == run ]]; then
+    mkdir -p results
+    BIGDATA_RESULTS_DIR=$(mktemp -d "$PWD/results/$(date -u +%Y%m%dT%H%M%S)-XXXXXXXX")
+    export BIGDATA_RESULTS_DIR
+    "$python" -u -m pipeline notebooks 2>&1 | tee "$BIGDATA_RESULTS_DIR/terminal.log"
+fi
