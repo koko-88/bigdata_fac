@@ -6,14 +6,17 @@ Analyze flight delays and predict at takeoff whether a flight will arrive at lea
 
 | Component | Version or configuration | Role |
 | --- | --- | --- |
-| Host | Windows with Oracle VirtualBox 7.2.6 | Run the Ubuntu virtual machine. |
-| Guest | Ubuntu Desktop 24.04.4 LTS, AMD64, with 6 GiB RAM and 4 vCPUs | Run the project tools and distributed jobs. |
+| Host | Windows x64 with PowerShell 7.2+ | Start the project tools and distributed jobs as Windows processes. |
 | Python | 3.12 in `.venv` | Run notebooks, Python scripts, and Spark workers. |
 | OpenJDK | 17 LTS | Run Hadoop and Spark. |
 | Apache Hadoop | 3.5.0 | Use HDFS for storage, YARN for scheduling, and Hadoop Streaming for Python MapReduce jobs. |
 | Apache Spark | 4.3.0 through PySpark | Use Spark SQL and DataFrames for analysis, RDDs and DataFrames for benchmarking, and MLlib for classification. |
 
-Run HDFS and YARN as a single-node cluster in Ubuntu with HDFS replication set to 1. Submit Spark jobs to YARN in client mode. The launcher keeps installation and runtime state under `.dev/`. It uses existing Hadoop settings when `HADOOP_CONF_DIR` is set. The driver, executors, and notebooks use the launcher’s Python environment.
+Run HDFS and YARN as a single-node cluster with HDFS replication set to 1. Submit Spark jobs to YARN in client mode. The driver, executors, and notebooks use the project’s Python environment.
+
+The Windows process running NodeManager needs the `Create symbolic links` user right to prepare job files. [Hadoop on Windows](https://github.com/apache/hadoop/blob/rel/release-3.5.0/BUILDING.txt#L598)
+
+`dev.ps1` keeps installation and runtime state under `.dev/`. The launcher uses the Apache Hadoop 3.5.0 archive with a version-matched Windows native build. It checks the archives against pinned checksums. The launcher generates `core-site.xml`, `hdfs-site.xml`, and `yarn-site.xml`. The benchmark submits its Streaming job to YARN explicitly. The launcher can also connect to an existing cluster through `HADOOP_HOME` and `HADOOP_CONF_DIR`. [Apache Hadoop release](https://hadoop.apache.org/release/3.5.0.html) · [Hadoop Windows native build](https://github.com/zehelh/winutils/releases/tag/hadoop-3.5.0)
 
 [Hadoop single-node setup](https://hadoop.apache.org/docs/r3.5.0/hadoop-project-dist/hadoop-common/SingleCluster.html) · [Spark on YARN](https://spark.apache.org/docs/4.3.0/running-on-yarn.html)
 
@@ -27,7 +30,7 @@ Run HDFS and YARN as a single-node cluster in Ubuntu with HDFS replication set t
 | `seaborn` | 0.13.2 | Additional statistical charts. |
 | `matplotlib` | 3.10.8 | Seaborn dependency. |
 
-Use `bash dev setup` to prepare Hadoop and Python, and `bash dev doctor` to check the setup. The [project README](README.md) lists the commands.
+Use `.\dev.ps1 setup` to prepare Hadoop and Python. Use `.\dev.ps1 doctor` to check the setup. The [project README](README.md) lists the commands.
 
 Use Python's standard library in the Hadoop Streaming scripts.
 
@@ -35,7 +38,9 @@ Use Python's standard library in the Hadoop Streaming scripts.
 
 Use the January–April 2024 monthly CSVs from BTS Reporting Carrier On-Time Performance. Use January–March for exploratory analysis and benchmark input. Reserve April for model evaluation. [BTS dataset](https://www.transtats.bts.gov/TableInfo.asp?QO_fu146_anzr=b0-gvzr&gnoyr_VQ=FGJ) · [Monthly archives](https://www.transtats.bts.gov/PREZIP/) · [Field dictionary and airport lookup](https://transtats.bts.gov/DL_SelectFields.aspx?QO_fu146_anzr=b0-gvzr&gnoyr_VQ=FGJ)
 
-Store the dataset under `/user/<ubuntu-user>/bigdata_fac/bts/` in HDFS.
+Store the dataset under `/user/<windows-user>/bigdata_fac/bts/` in HDFS.
+
+Ingestion reads the four monthly CSVs and `L_AIrport_ID.csv` from `data/` in the checkout. It records their BTS URLs and local SHA-256 hashes in `run.json`. The local CSVs were exported from the monthly BTS Parquet mirror. The airport lookup is the mirrored BTS lookup saved as UTF-8. [Flight data mirror](https://huggingface.co/datasets/rwcitek/bts) · [Airport lookup mirror](https://github.com/mhammadhasan123s/bts-flight-delay-analysis/blob/main/data/lookup/L_AIRPORT_ID.csv)
 
 | Subdirectory | Format and purpose |
 | --- | --- |
@@ -99,11 +104,11 @@ Verify that two hours at the same airport produce two distinct keys. Streaming s
 
 ### Resource constraints
 
-Share the VM's 6 GiB between Ubuntu, Hadoop, and the Spark JVM and Python processes. Check free disk for staging, Parquet, and shuffle files. Start with a small input and bring only small aggregates into Python for charts. If Pandas needs a sample, run all four engines on that same sample. [Spark memory settings](https://spark.apache.org/docs/4.3.0/configuration.html#application-properties) · [PySpark `toPandas`](https://spark.apache.org/docs/4.3.0/api/python/reference/pyspark.sql/api/pyspark.sql.DataFrame.toPandas.html)
+Hadoop, Spark, and Python share the Windows host's memory. Check free disk for staging, Parquet, and shuffle files. Start with a small input and bring only small aggregates into Python for charts. If Pandas needs a sample, run all four engines on that same sample. [Spark memory settings](https://spark.apache.org/docs/4.3.0/configuration.html#application-properties) · [PySpark `toPandas`](https://spark.apache.org/docs/4.3.0/api/python/reference/pyspark.sql/api/pyspark.sql.DataFrame.toPandas.html)
 
 ### Reproducibility
 
-Use `bash dev doctor` for the runtime versions and cluster health. Each run keeps the HDFS paths and BTS checksums in `run.json`. Each notebook gets a fresh kernel and saves its results below the code that produced them. `terminal.log` records the steps and summaries. The notebook `.log` files and the benchmark `run.log` files retain the engine diagnostics. [Spark on YARN](https://spark.apache.org/docs/4.3.0/running-on-yarn.html) · [Faculty project brief](./BDAFinal_Project.pdf)
+Use `.\dev.ps1 doctor` for the runtime versions and cluster health. Each run keeps the HDFS paths and BTS checksums in `run.json`. Each notebook gets a fresh kernel and saves its results below the code that produced them. `terminal.log` records the steps and summaries. The notebook `.log` files and the benchmark `run.log` files retain the engine diagnostics. [Spark on YARN](https://spark.apache.org/docs/4.3.0/running-on-yarn.html) · [Faculty project brief](./BDAFinal_Project.pdf)
 
 ### HDFS data consistency
 

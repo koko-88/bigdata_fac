@@ -4,47 +4,53 @@
 
 ## شغّل المشروع
 
-افتح تيرمنال **Ubuntu 24.04**. لو جهازك Windows، افتح التيرمنال جوّه ماكينة Ubuntu الافتراضية. هتحتاج Git لتنزيل الريبو واتصال إنترنت ومساحة للبيانات. التشغيل الموثّق استخدم ٤ معالجات افتراضية وذاكرة ٦ جيجابايت.
+افتح **PowerShell 7.2 أو أحدث** على Windows x64. هتحتاج Python 3.12 x64 متاح من خلال Python Launcher أو uv، وإنترنت لأول تجهيز للمكتبات. حط ملفات BTS الأربعة من يناير لأبريل 2024 وملف `L_AIrport_ID.csv` في فولدر `data/` في جذر الريبو.
 
-```bash
+```powershell
 git clone https://github.com/koko-88/bigdata_fac.git
 cd bigdata_fac
-bash dev run
+.\dev.ps1 run
 ```
 
-أول تشغيل بيجهّز Java وHadoop وبيئة Python ومكتباتها. بعدها بينزّل البيانات ويشغّل الأربع notebooks. لو حزم Ubuntu ناقصة، التيرمنال ممكن يطلب كلمة سر `sudo` وقت تثبيتها. علامة الاكتمال هي `Completed 4 notebooks.`
+أول تشغيل بيجهّز JDK 17 وHadoop ومكتبات Python محليًا. بعدها بيقرأ ملفات BTS من `data/` ويشغّل الأربع notebooks. علامة الاكتمال هي `Completed 4 notebooks.`
+
+لو ظهر إن NodeManager محتاج صلاحية `Create symbolic links`، افتح PowerShell 7 كـAdministrator ونفّذ `.\dev.ps1 hadoop` من الريبو. بعدها ارجع للتيرمنال العادي وشغّل `.\dev.ps1 run`.
+
+أول notebook بيطابق بصمة كل CSV محلي بنسخته على HDFS. ملفات البيانات الكبيرة مستبعدة من Git.
 
 ### لو محتاج تشغّل خطوة لوحدها
 
 | الأمر | بيعمل إيه؟ |
 | --- | --- |
-| `bash dev hadoop` | يجهّز Hadoop 3.5.0 ويشغّل HDFS وYARN. |
-| `bash dev python` | يجهّز Python 3.12 والمكتبات وبيئة `.venv`. |
-| `bash dev setup` | يجهّز Hadoop وPython. |
-| `bash dev doctor` | يفحص الإصدارات والخدمات والبيئة الحالية. |
-| `bash dev run` | يجهّز البيئة ويشغّل المشروع بالكامل. |
+| `.\dev.ps1 hadoop` | يجهّز Hadoop 3.5.0 ويشغّل HDFS وYARN. |
+| `.\dev.ps1 python` | يجهّز مكتبات Python والـkernel في `.venv`. |
+| `.\dev.ps1 setup` | يجهّز Hadoop وPython. |
+| `.\dev.ps1 doctor` | يفحص الإصدارات والخدمات والبيئة الحالية. |
+| `.\dev.ps1 run` | يجهّز البيئة ويشغّل المشروع بالكامل. |
 
 ### ترتيب الريبو
 
-- `scripts/` فيه سكريبت التجهيز وكود Python والمعالجة بـHadoop Streaming.
+- `dev.ps1` بيجهّز البيئة ويشغّل المشروع.
+- `scripts/` فيه كود Python والمعالجة بـHadoop Streaming.
 - `notebooks/` فيه مراحل التحميل والتحليل ومقارنة الأداء والتنبؤ.
+- `data/` فيه ملفات CSV اللي التشغيل بيقرأ منها.
 - `.dev/` بيتعمل محليًا وبيحفظ Hadoop وبيانات HDFS وسجلات الخدمات.
 
 ## هتلاقي النتائج فين؟
 
-اقرأ الـnotebooks بالترتيب. كل جزء بيبدأ بالخطوة، وبعدها الكود والنتيجة. لو شغّلت المشروع تاني، `bash dev run` بيطبع فولدر النتائج جوّه `results/` وبيحفظ هناك النسخ المنفّذة من الأربع notebooks.
+اقرأ الـnotebooks بالترتيب. كل جزء بيبدأ بالخطوة، وبعدها الكود والنتيجة. كل تشغيل بـ`.\dev.ps1 run` بيطبع فولدر جديد جوّه `results/` ويحفظ فيه النسخ المنفّذة من الأربع notebooks.
 
 | الـnotebook | بتعمل إيه؟ |
 | --- | --- |
-| [تحميل البيانات](notebooks/01_data_ingestion.ipynb) | تنزّل البيانات وتخزّنها في HDFS. |
+| [تحميل البيانات](notebooks/01_data_ingestion.ipynb) | تقرأ CSV من `data/` وتخزّنها في HDFS. |
 | [تنظيف البيانات وتحليلها](notebooks/02_data_processing_eda.ipynb) | تنظّف البيانات وتطلع جداول ورسومات التأخّر والإلغاء. |
 | [مقارنة الأداء](notebooks/03_performance_benchmark.ipynb) | تقارن Pandas وHadoop MapReduce وSpark RDDs وSpark DataFrames على نفس المدخلات. |
 | [التنبؤ بتأخّر الوصول](notebooks/04_machine_learning.ipynb) | تدرّب النموذجين وتقارنهم بقاعدة التنبؤ الأساسية على بيانات أبريل. |
 
 `terminal.log` فيه خطوات التشغيل وملخص النتائج. `run.json` فيه مسارات HDFS وبصمات ملفات BTS. لو محرك وقف في المقارنة، افتح `run.log` بتاع المحاولة تحت `benchmark/`.
 
-للتشغيل اليدوي، نفّذ `bash dev setup` وبعدين افتح الـnotebooks بالترتيب واختار kernel باسم `Python 3.12 (bigdata_fac)`.
+للتعديل والتشغيل اليدوي، نفّذ `.\dev.ps1 setup` وافتح نسخة الريبو في محرّر بيدعم Jupyter. اختار kernel باسم `Python 3.12 (bigdata_fac)` أو اختار بيئة `.venv` والـkernel المسجّل فيها. عدّل الملفات تحت `notebooks/` وشغّلها بالترتيب. التشغيل اليدوي بيستخدم `results/run.json` عشان كل مرحلة تعرف ملفات المرحلة اللي قبلها.
 
-- [تقرير المشروع](Flight_Delay_Analysis_Report.pdf) فيه التحليل ومقارنة الأداء وتقييم النموذجين من التشغيل الموثّق وقت إعداد التقرير.
+- [تقرير المشروع](Flight_Delay_Analysis_Report.pdf) فيه التحليل ومقارنة الأداء وتقييم النموذجين من تشغيل Ubuntu وقت إعداد التقرير.
 - [أرشيف الأدلة](flight-delay-evidence.zip) فيه النوتبوكس والـ logs من آخر تشغيل جوّه `latest/`. تشغيل التقرير موجود في جذر الأرشيف. أوقات المقارنة ممكن تختلف بين التشغيلين.
 - [التفاصيل التقنية](tech_stack.md) فيها إعدادات التشغيل وأدوار المكتبات.

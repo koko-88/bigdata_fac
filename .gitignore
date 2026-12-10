@@ -4,6 +4,7 @@
 
 /.venv/
 /.dev/
+/data/
 /results/
 __pycache__/
 .ipynb_checkpoints/

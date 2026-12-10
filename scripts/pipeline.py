@@ -65,8 +65,28 @@ def save_run(record):
 
 
 # HDFS
+def hadoop_command(main_class, *arguments):
+    home = Path(os.environ["HADOOP_HOME"])
+    java = Path(os.environ["JAVA_HOME"]) / "bin" / "java.exe"
+    return [
+        str(java), "-Xmx512m", f"-Dhadoop.home.dir={home}",
+        f"-Djava.library.path={home / 'bin'}", "-cp", os.environ["BIGDATA_HADOOP_CLASSPATH"],
+        main_class, *arguments,
+    ]
+
+
+def hdfs_command(*arguments):
+    return hadoop_command("org.apache.hadoop.fs.FsShell", *arguments)
+
+
+def streaming_command(*arguments):
+    jar = Path(os.environ["HADOOP_HOME"]) / "share/hadoop/tools/lib/hadoop-streaming-3.5.0.jar"
+    return hadoop_command("org.apache.hadoop.util.RunJar", str(jar), *arguments)
+
+
 def hdfs_root():
-    uri = subprocess.check_output(["hdfs", "getconf", "-confKey", "fs.defaultFS"], text=True).strip()
+    command = hadoop_command("org.apache.hadoop.hdfs.tools.GetConf", "-confKey", "fs.defaultFS")
+    uri = subprocess.check_output(command, text=True).strip()
     if not uri.startswith("hdfs://"):
         raise ValueError(f"Expected HDFS, found {uri}")
     directory = os.environ.get("BIGDATA_HDFS_ROOT", f"/user/{getuser()}/bigdata_fac/bts")
@@ -82,7 +102,7 @@ def file_hash(path):
 
 
 def hdfs_hash(path):
-    with subprocess.Popen(["hdfs", "dfs", "-cat", path], stdout=subprocess.PIPE) as process:
+    with subprocess.Popen(hdfs_command("-cat", path), stdout=subprocess.PIPE) as process:
         digest = hashlib.file_digest(process.stdout, "sha256").hexdigest()
         if process.wait():
             raise RuntimeError(f"Could not read {path} from HDFS")
@@ -116,7 +136,11 @@ def spark_session(name):
     os.environ["PYSPARK_PYTHON"] = sys.executable
     spark = (
         SparkSession.builder.master("yarn").appName(name)
-        .config(map={**SPARK_SETTINGS, "spark.pyspark.python": sys.executable})
+        .config(map={
+            **SPARK_SETTINGS,
+            "spark.pyspark.python": sys.executable,
+            "spark.executorEnv.PYTHONPATH": str(SCRIPTS_DIR),
+        })
         .getOrCreate()
     )
     if not spark.sparkContext.applicationId.startswith("application_"):
