@@ -1,4 +1,4 @@
-param([string]$Action = 'run')
+param([string]$Action = 'setup')
 
 $ErrorActionPreference = 'Stop'
 
@@ -9,46 +9,16 @@ if ($Action -in @('help', '-h', '--help', '-?')) {
 if ($Action -notin @('hdfs', 'hadoop', 'python', 'setup', 'doctor', 'run')) {
     throw "Unknown command '$Action'. Run .\dev.ps1 --help."
 }
-if ($PSVersionTable.PSVersion -lt [version]'7.2') {
-    $candidates = @(
-        (Get-Command pwsh.exe -CommandType Application -All -ErrorAction SilentlyContinue).Source
-        (Join-Path $env:ProgramFiles 'PowerShell/7/pwsh.exe')
-        (Join-Path $env:USERPROFILE '.cache/codex-runtimes/codex-primary-runtime/dependencies/native/powershell/pwsh.exe')
-    )
-    foreach ($pwshPath in ($candidates | Select-Object -Unique)) {
-        if (-not $pwshPath -or -not (Test-Path -LiteralPath $pwshPath -PathType Leaf)) { continue }
-        $version = & $pwshPath -NoProfile -NonInteractive -Command '$PSVersionTable.PSVersion.ToString()' 2>$null
-        if ($LASTEXITCODE -ne 0 -or -not $version -or [version]$version -lt [version]'7.2') { continue }
-        Write-Host "Continuing in PowerShell $version."
-        & $pwshPath -NoProfile -File $PSCommandPath $Action
-        exit $LASTEXITCODE
-    }
-    throw 'Install PowerShell 7.2 or later and run this command again.'
+if ($env:OS -ne 'Windows_NT' -or
+    ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64' -and $env:PROCESSOR_ARCHITEW6432 -ne 'AMD64')) {
+    throw 'This project launcher requires Windows x64.'
+}
+$state = Join-Path $PSScriptRoot '.dev'
+if ((Test-Path -LiteralPath $state) -and
+    ((Get-Item -LiteralPath $state -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    throw '.dev must be a directory inside the checkout.'
 }
 $PSNativeCommandUseErrorActionPreference = $false
-
-if (-not $IsWindows -or [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64') {
-    throw 'Use PowerShell 7 on Windows x64.'
-}
-
-$state = Join-Path $PSScriptRoot '.dev'
-$venv = Join-Path $PSScriptRoot '.venv'
-$python = Join-Path $venv 'Scripts/python.exe'
-$scripts = Join-Path $PSScriptRoot 'scripts'
-$hadoopVersion = '3.5.0'
-$managed = -not $env:HADOOP_CONF_DIR -or $env:HADOOP_CONF_DIR -eq (Join-Path $state "hadoop-$hadoopVersion/etc/hadoop")
-$packages = @(
-    'pyspark[ml]==4.3.0', 'pandas==2.3.3', 'plotly==6.6.0', 'seaborn==0.13.2',
-    'matplotlib==3.10.8', 'nbclient==0.11.0', 'ipykernel==7.4.0'
-)
-$services = [ordered]@{
-    namenode = 'org.apache.hadoop.hdfs.server.namenode.NameNode'
-    datanode = 'org.apache.hadoop.hdfs.server.datanode.DataNode'
-    resourcemanager = 'org.apache.hadoop.yarn.server.resourcemanager.ResourceManager'
-    nodemanager = 'org.apache.hadoop.yarn.server.nodemanager.NodeManager'
-}
-$logs = Join-Path $state 'logs'
-$pidDir = Join-Path $state 'pids'
 
 function Invoke-Checked([string]$program, [string[]]$arguments) {
     & $program @arguments
@@ -57,7 +27,7 @@ function Invoke-Checked([string]$program, [string[]]$arguments) {
     }
 }
 
-function Get-Archive([string]$fileName, [string]$url, [string]$algorithm, [string]$digest) {
+function Get-Archive([string]$fileName, [string]$url, [string]$algorithm, [string]$digest, [switch]$resume) {
     $folder = (New-Item -ItemType Directory -Path (Join-Path $state 'downloads') -Force).FullName
     $archive = Join-Path $folder $fileName
     if (Test-Path -LiteralPath $archive) {
@@ -66,8 +36,22 @@ function Get-Archive([string]$fileName, [string]$url, [string]$algorithm, [strin
     }
     $partial = "$archive.partial"
     Write-Host "Downloading $fileName"
-    Invoke-Checked curl.exe @('--fail', '--location', '--silent', '--show-error',
-        '--connect-timeout', '20', '--max-time', '600', '--retry', '2', '--output', $partial, $url)
+    $transfer = @('--fail', '--location', '--silent', '--show-error', '--connect-timeout', '20', '--output', $partial)
+    if ($resume) {
+        for ($attempt = 1; $attempt -le 16; $attempt++) {
+            $before = (Get-Item -LiteralPath $partial -ErrorAction SilentlyContinue).Length
+            & curl.exe @transfer --max-time 120 --continue-at - $url
+            if ($LASTEXITCODE -eq 0) { break }
+            $after = (Get-Item -LiteralPath $partial -ErrorAction SilentlyContinue).Length
+            if ($attempt -eq 16 -or $after -le $before) {
+                if ($after -and (Get-FileHash -LiteralPath $partial -Algorithm $algorithm).Hash -eq $digest) { break }
+                throw "Could not finish downloading $fileName. Run setup again to resume."
+            }
+            Write-Host "Resuming $fileName from $after bytes."
+        }
+    } else {
+        Invoke-Checked curl.exe ($transfer + @('--max-time', '600', '--retry', '2', $url))
+    }
     if ((Get-FileHash -LiteralPath $partial -Algorithm $algorithm).Hash -ne $digest) {
         throw "Checksum mismatch for $partial."
     }
@@ -83,6 +67,76 @@ function Remove-StagingDirectory([string]$path) {
     }
     Remove-Item -LiteralPath $resolved -Recurse -Force
 }
+
+function Install-PortableTool([string]$folder, [string]$archiveName, [string]$url, [string]$digest,
+                              [string]$exe, [int]$strip = 0) {
+    $executable = Join-Path $folder $exe
+    if (Test-Path -LiteralPath $executable -PathType Leaf) { return $executable }
+    if (Test-Path -LiteralPath $folder) { throw "Incomplete installation at $folder." }
+    $archive = Get-Archive $archiveName $url SHA256 $digest
+    $stage = (New-Item -ItemType Directory -Path (Join-Path $state "install-$([guid]::NewGuid())")).FullName
+    try {
+        $arguments = @('-xf', $archive, '-C', $stage)
+        if ($strip) { $arguments += @('--strip-components', [string]$strip) }
+        Invoke-Checked tar.exe $arguments
+        if (-not (Test-Path -LiteralPath (Join-Path $stage $exe) -PathType Leaf)) {
+            throw "$archiveName does not contain $exe."
+        }
+        Move-Item -LiteralPath $stage -Destination $folder
+    } finally {
+        if (Test-Path -LiteralPath $stage) { Remove-StagingDirectory $stage }
+    }
+    return $executable
+}
+
+if ($PSVersionTable.PSVersion -lt [version]'7.2') {
+    $portablePowerShell = Join-Path $state 'powershell-7.6.10'
+    $candidates = @(
+        (Join-Path $portablePowerShell 'pwsh.exe')
+        (Get-Command pwsh.exe -CommandType Application -All -ErrorAction SilentlyContinue).Source
+        (Join-Path $env:ProgramFiles 'PowerShell/7/pwsh.exe')
+        (Join-Path $env:USERPROFILE '.cache/codex-runtimes/codex-primary-runtime/dependencies/native/powershell/pwsh.exe')
+    )
+    foreach ($pwshPath in ($candidates | Select-Object -Unique)) {
+        if (-not $pwshPath -or -not (Test-Path -LiteralPath $pwshPath -PathType Leaf)) { continue }
+        $version = & $pwshPath -NoProfile -NonInteractive -Command '$PSVersionTable.PSVersion.ToString()' 2>$null
+        if ($LASTEXITCODE -ne 0 -or -not $version -or [version]$version -lt [version]'7.2') { continue }
+        Write-Host "Continuing in PowerShell $version."
+        & $pwshPath -NoProfile -ExecutionPolicy RemoteSigned -File $PSCommandPath $Action
+        exit $LASTEXITCODE
+    }
+    New-Item -ItemType Directory -Path $state -Force | Out-Null
+    $bootstrap = [IO.File]::Open((Join-Path $state 'powershell.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+    try {
+        $pwshPath = Install-PortableTool $portablePowerShell 'powershell-7.6.10-win-x64.zip' `
+            'https://github.com/PowerShell/PowerShell/releases/download/v7.6.10/PowerShell-7.6.10-win-x64.zip' `
+            '7d871531806eb1646264e4bbabd9f0c30c23355591bc756bb9909448c29ae166' 'pwsh.exe'
+    } finally {
+        $bootstrap.Dispose()
+    }
+    Write-Host 'Continuing in the project PowerShell 7.'
+    & $pwshPath -NoProfile -ExecutionPolicy RemoteSigned -File $PSCommandPath $Action
+    exit $LASTEXITCODE
+}
+
+$venv = Join-Path $PSScriptRoot '.venv'
+$python = Join-Path $venv 'Scripts/python.exe'
+$scripts = Join-Path $PSScriptRoot 'scripts'
+$hadoopVersion = '3.5.0'
+$pysparkVersion = '4.3.0'
+$managed = -not $env:HADOOP_CONF_DIR -or $env:HADOOP_CONF_DIR -eq (Join-Path $state "hadoop-$hadoopVersion/etc/hadoop")
+$packages = @(
+    "pyspark[ml]==$pysparkVersion", 'pandas==2.3.3', 'plotly==6.6.0', 'seaborn==0.13.2',
+    'matplotlib==3.10.8', 'nbclient==0.11.0', 'ipykernel==7.4.0', 'pyarrow==23.0.1'
+)
+$services = [ordered]@{
+    namenode = 'org.apache.hadoop.hdfs.server.namenode.NameNode'
+    datanode = 'org.apache.hadoop.hdfs.server.datanode.DataNode'
+    resourcemanager = 'org.apache.hadoop.yarn.server.resourcemanager.ResourceManager'
+    nodemanager = 'org.apache.hadoop.yarn.server.nodemanager.NodeManager'
+}
+$logs = Join-Path $state 'logs'
+$pidDir = Join-Path $state 'pids'
 
 function Test-Jdk([string]$homePath) {
     if (-not $homePath -or -not (Test-Path -LiteralPath (Join-Path $homePath 'bin/javac.exe') -PathType Leaf)) {
@@ -284,9 +338,9 @@ function Start-HadoopAsAdministrator {
     }
 
     Write-Host 'YARN NodeManager needs the Windows Create symbolic links user right. Approve the Windows prompt to start Hadoop.'
-    $arguments = @('-NoProfile', '-File', ('"' + $PSCommandPath + '"'), 'hadoop')
+    $arguments = @('-NoProfile', '-ExecutionPolicy', 'RemoteSigned', '-File', ('"' + $PSCommandPath + '"'), 'hadoop')
     $process = Start-Process -FilePath (Join-Path $PSHOME 'pwsh.exe') -Verb RunAs -ArgumentList $arguments `
-        -WorkingDirectory $PSScriptRoot -PassThru
+        -WorkingDirectory $PSScriptRoot -WindowStyle Hidden -PassThru
     try {
         $process.WaitForExit()
         if ($process.ExitCode -ne 0) { throw "Administrator Hadoop startup exited with code $($process.ExitCode). Check $logs." }
@@ -364,7 +418,9 @@ function Find-Python312 {
         $path = & $uv.Source --no-cache python find --no-project --no-python-downloads 3.12 2>$null
         if ($LASTEXITCODE -eq 0) { return $path }
     }
-    throw 'Install Python 3.12 x64 with the Python launcher or uv, then run .\dev.ps1 python.'
+    return (Install-PortableTool (Join-Path $state 'python-3.12.15') 'python-3.12.15-win-x64.tar.gz' `
+        'https://github.com/astral-sh/python-build-standalone/releases/download/20261013/cpython-3.12.15%2B20261013-x86_64-pc-windows-msvc-install_only_stripped.tar.gz' `
+        '7a2aef48e5ee569e310b29b32681debbc5d888e92790d85331a47736c6b06aad' 'python.exe' 1)
 }
 
 function Test-ProjectPackages {
@@ -380,7 +436,8 @@ function Register-ProjectScripts {
 import os, sysconfig
 from pathlib import Path
 site = Path(sysconfig.get_path("purelib"))
-site.joinpath("bigdata_fac.pth").write_text(os.environ["BIGDATA_SCRIPTS_DIR"] + "\n", encoding="ascii")
+scripts = ascii(os.environ["BIGDATA_SCRIPTS_DIR"])
+site.joinpath("bigdata_fac.pth").write_text(f"import sys; sys.path.append({scripts})\n", encoding="ascii")
 site.joinpath("pipeline.py").write_text(
     "import importlib.util, sys\n"
     "from pathlib import Path\n"
@@ -414,7 +471,15 @@ function Install-ProjectPython {
     Register-ProjectScripts
     Check-ProjectPython
     if (-not (Test-ProjectPackages)) {
-        Invoke-Checked $python (@('-m', 'pip', '--disable-pip-version-check', 'install') + $packages)
+        $requirements = $packages.Clone()
+        & $python -c 'from importlib.metadata import version; import sys; sys.exit(version("pyspark") != sys.argv[1])' $pysparkVersion 2>$null
+        if ($LASTEXITCODE -ne 0) {
+            $sparkArchive = Get-Archive "pyspark-$pysparkVersion.tar.gz" `
+                'https://files.pythonhosted.org/packages/46/b2/4e28aaffe28db4745ac5df3ee9115719c1b5da5cce4106bee99c82d1eb2c/pyspark-4.3.0.tar.gz' SHA256 `
+                'e8c517948eff7088a7aa07449aa8eafa4a15a8d50319de2525a6fd26622476c6' -resume
+            $requirements[0] = "pyspark[ml] @ $(([uri]$sparkArchive).AbsoluteUri)"
+        }
+        Invoke-Checked $python (@('-m', 'pip', '--disable-pip-version-check', 'install') + $requirements)
     }
     Invoke-Checked $python @('-m', 'pip', 'check')
     $kernel = @('-m', 'ipykernel', 'install', '--sys-prefix', '--name', 'bigdata-fac', '--display-name', 'Python 3.12 (bigdata_fac)')
@@ -424,6 +489,88 @@ function Install-ProjectPython {
         if ($value) { $kernel += @('--env', $name, $value) }
     }
     Invoke-Checked $python $kernel
+}
+
+function Install-ProjectData {
+    $data = (New-Item -ItemType Directory -Path (Join-Path $PSScriptRoot 'data') -Force).FullName
+    $snapshot = 'https://huggingface.co/datasets/rwcitek/bts/resolve/dbf1bb7767a240dd8b8306200abea09abe1d3b46'
+    $inputs = @(
+        @{
+            Name = '4cf1d186-3fdc-44fd-8021-ea877f7ef27c'
+            Archive = '04a0bc38ed8c079ea71b815f991e22047798365bf1e5a49bb1d50cfa81ee0886'
+            Csv = 'c15f7a34d472cac9aa0b8f3cba4f3d27f63e0d4c84c265f8fdfd676fad3e2609'
+        }
+        @{
+            Name = '3606b560-643b-4ab1-9e38-c4e07e2d1a0a'
+            Archive = '25fa0f892507093fcc239106a832a315c0725f23b6464e6ac5d06d5166dfe210'
+            Csv = '5775ed2911209e67fe663d813c58edd4f03b769161a914ef579691223524df72'
+        }
+        @{
+            Name = '31c6c55f-01bb-4ee1-a86d-9b9986049a90'
+            Archive = '715efceab6de3560434756bf398e95faedd44628ff3b2bdca33bfdae20d30d0b'
+            Csv = '2e0336e0fdfa54c873c8d05223a9ff517e06d6d8ec626864182992434034df95'
+        }
+        @{
+            Name = '1528ef3c-060c-4aa4-ac4b-19920a261b0b'
+            Archive = 'c9092d538ef99f24f5fc22a8736a70dfef7f321233be7db35b4910ca45930e1a'
+            Csv = '34b5a23739a4961a127f50bf388f1bc753c31f4bcf2974ffb46f32809d88a37b'
+        }
+    )
+    for ($month = 1; $month -le $inputs.Count; $month++) {
+        $monthInput = $inputs[$month - 1]
+        $csvName = "On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2024_${month}.csv"
+        $destination = Join-Path $data $csvName
+        if (Test-Path -LiteralPath $destination -PathType Leaf) { continue }
+        $archiveName = 'bts-2024-{0:00}.parquet' -f $month
+        $archive = Get-Archive $archiveName "$snapshot/BTS/Year=2024/Month=$month/$($monthInput.Name).parquet" SHA256 $monthInput.Archive
+        $stage = (New-Item -ItemType Directory -Path (Join-Path $state "install-$([guid]::NewGuid())")).FullName
+        try {
+            $stagedCsv = Join-Path $stage $csvName
+            Write-Host "Preparing $csvName"
+            Invoke-Checked $python @('-c', @'
+from pathlib import Path
+import sys
+
+from pyarrow.parquet import ParquetFile
+from pipeline import HEADER
+
+source, output, month = sys.argv[1:]
+with Path(output).open("w", encoding="utf-8", newline="") as target:
+    for index, batch in enumerate(ParquetFile(source).iter_batches(batch_size=65536)):
+        rows = batch.to_pandas(integer_object_nulls=True).rename(columns={"column109": ""})
+        rows.insert(0, "Year", 2024)
+        rows.insert(2, "Month", int(month))
+        rows.loc[:, HEADER].to_csv(target, index=False, header=index == 0, lineterminator="\n")
+'@, $archive, $stagedCsv, [string]$month)
+            if ((Get-FileHash -LiteralPath $stagedCsv -Algorithm SHA256).Hash -ne $monthInput.Csv) {
+                throw "The prepared CSV differs from the verified snapshot: $csvName."
+            }
+            [IO.File]::Move($stagedCsv, $destination)
+        } finally {
+            Remove-StagingDirectory $stage
+        }
+    }
+
+    $lookup = Join-Path $data 'L_AIrport_ID.csv'
+    if (-not (Test-Path -LiteralPath $lookup -PathType Leaf)) {
+        $url = 'https://raw.githubusercontent.com/mhammadhasan123s/bts-flight-delay-analysis/079839eb26a6737c55bbc38119c12f11c1d7e5ca/data/lookup/L_AIRPORT_ID.csv'
+        $archive = Get-Archive 'BTS-L_Airport_ID.csv' $url SHA256 'd97ddaba4373992933eed9b6b8b0def077095d91629f1fd0cf85f546d45ed443'
+        $stage = (New-Item -ItemType Directory -Path (Join-Path $state "install-$([guid]::NewGuid())")).FullName
+        try {
+            $utf8Lookup = Join-Path $stage 'L_AIrport_ID.csv'
+            [Text.Encoding]::RegisterProvider([Text.CodePagesEncodingProvider]::Instance)
+            $content = [IO.File]::ReadAllText($archive, [Text.Encoding]::GetEncoding(1252))
+            [IO.File]::WriteAllText($utf8Lookup, $content.Replace("`r`n", "`n"), [Text.UTF8Encoding]::new($false))
+            if ((Get-FileHash -LiteralPath $utf8Lookup -Algorithm SHA256).Hash -ne
+                'f9d54965c76b7dd07baa46a58f90d0fc618eab6f72a0d03fe9216e3b83859885') {
+                throw 'The prepared airport lookup differs from the verified snapshot.'
+            }
+            [IO.File]::Move($utf8Lookup, $lookup)
+        } finally {
+            Remove-StagingDirectory $stage
+        }
+    }
+    Write-Host 'Local BTS inputs are ready.'
 }
 
 Push-Location -LiteralPath $PSScriptRoot
@@ -471,12 +618,15 @@ try {
             Set-ProjectHadoop $false
         }
         if ($Action -notin @('hdfs', 'hadoop')) { Install-ProjectPython }
+        if ($Action -in @('setup', 'run')) { Install-ProjectData }
         if ($Action -ne 'python') { Start-ProjectCluster ($Action -eq 'hdfs') }
     } finally {
         $lock.Dispose()
     }
 
-    if ($Action -eq 'run') {
+    if ($Action -eq 'setup') {
+        Write-Host 'Setup complete. Open notebook 1 and select the Python 3.12 (bigdata_fac) kernel.'
+    } elseif ($Action -eq 'run') {
         $runId = [DateTime]::UtcNow.ToString("yyyyMMdd'T'HHmmss") + '-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
         $resultPath = (New-Item -ItemType Directory -Path (Join-Path $PSScriptRoot "results/$runId") -Force).FullName
         $oldResults = $env:BIGDATA_RESULTS_DIR

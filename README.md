@@ -2,21 +2,33 @@
 
 بنحلّل بيانات الرحلات الداخلية في أمريكا من يناير لأبريل ٢٠٢٤. بنستخدم بيانات يناير لمارس عشان نعرف معدلات التأخير والإلغاء حسب الشهر والساعة والمطار وشركة الطيران. بنقارن كمان سرعة أربع طرق لتنفيذ نفس عملية العد، وبندرّب نموذجين يتوقعوا وقت الإقلاع إذا كانت الرحلة هتوصل متأخرة ١٥ دقيقة أو أكتر. بيانات أبريل مخصصة للاختبار النهائي.
 
-## شغّل المشروع
+## نزّل وشغّل المشروع لأول مرة
 
-افتح **PowerShell 7.2 أو أحدث** على Windows x64. هتحتاج Python 3.12 x64 متاح من خلال Python Launcher أو uv، وإنترنت لأول تجهيز للمكتبات. حط ملفات BTS الأربعة من يناير لأبريل 2024 وملف `L_AIrport_ID.csv` في فولدر `data/` في جذر الريبو.
+الخطوات دي لـWindows x64. هتحتاج Git for Windows، واتصال إنترنت وقت التجهيز، وCursor أو أي IDE فيه دعم Jupyter.
 
-```powershell
-git clone https://github.com/koko-88/bigdata_fac.git
-cd bigdata_fac
-.\dev.ps1 run
-```
+1. افتح [صفحة المشروع على GitHub](https://github.com/koko-88/bigdata_fac)، واضغط زر **Code**، واختار **HTTPS** وانسخ الرابط.
+2. افتح الفولدر اللي عايز تنزّل المشروع فيه. اكتب `powershell` في شريط عنوان الفولدر واضغط Enter. في نافذة PowerShell شغّل الأمرين دول، كل أمر في سطر.
 
-أول تشغيل بيجهّز JDK 17 وHadoop ومكتبات Python محليًا. بعدها بيقرأ ملفات BTS من `data/` ويشغّل الأربع notebooks. علامة الاكتمال هي `Completed 4 notebooks.`
+   ```powershell
+   git clone https://github.com/koko-88/bigdata_fac.git
+   cd bigdata_fac
+   ```
 
-لو ظهر إن NodeManager محتاج صلاحية `Create symbolic links`، افتح PowerShell 7 كـAdministrator ونفّذ `.\dev.ps1 hadoop` من الريبو. بعدها ارجع للتيرمنال العادي وشغّل `.\dev.ps1 run`.
+3. في نفس النافذة شغّل أمر التجهيز.
 
-أول notebook بيطابق بصمة كل CSV محلي بنسخته على HDFS. ملفات البيانات الكبيرة مستبعدة من Git.
+   ```powershell
+   powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\dev.ps1 setup
+   ```
+
+   الأمر بينزّل الداتا في `data/`، ويجهّز Python وJava وHadoop وPySpark والـkernel، ويبدأ خدمات HDFS وYARN. لو Windows طلب صلاحية لتشغيل NodeManager، اضغط **Yes**. استنى رسالة `Setup complete`. الأمر ده بيجهّز البيئة بس، وتشغيل خلايا النوتبوكس هيبقى من الـIDE.
+
+4. افتح Cursor أو الـIDE اللي بتستخدمه. من **File → Open Folder** اختار فولدر `bigdata_fac` اللي اتنزّل. افتح أول نوتبوك من فولدر `notebooks`، ومن **Select Kernel** اختار `Python 3.12 (bigdata_fac)`.
+5. شغّل خلايا كل نوتبوك من فوق لتحت. ممكن تدوس **Run All** جوّه النوتبوك المفتوحة. استنى كل واحدة تخلص قبل ما تفتح اللي بعدها بالترتيب ده.
+
+   1. [`01_data_ingestion.ipynb`](notebooks/01_data_ingestion.ipynb) بترفع ملفات الداتا لـHDFS وتكتب `results/run.csv`.
+   2. [`02_data_processing_eda.ipynb`](notebooks/02_data_processing_eda.ipynb) بتنضّف الداتا وتعرض الجداول والرسومات.
+   3. [`03_performance_benchmark.ipynb`](notebooks/03_performance_benchmark.ipynb) بتقارن طرق المعالجة.
+   4. [`04_machine_learning.ipynb`](notebooks/04_machine_learning.ipynb) بتدرّب النماذج وتقيّمها.
 
 ### لو محتاج تشغّل خطوة لوحدها
 
@@ -24,9 +36,9 @@ cd bigdata_fac
 | --- | --- |
 | `.\dev.ps1 hadoop` | يجهّز Hadoop 3.5.0 ويشغّل HDFS وYARN. |
 | `.\dev.ps1 python` | يجهّز مكتبات Python والـkernel في `.venv`. |
-| `.\dev.ps1 setup` | يجهّز Hadoop وPython. |
+| `.\dev.ps1 setup` | يجهّز الداتا والخدمات والـkernel للتشغيل اليدوي. |
 | `.\dev.ps1 doctor` | يفحص الإصدارات والخدمات والبيئة الحالية. |
-| `.\dev.ps1 run` | يجهّز البيئة ويشغّل المشروع بالكامل. |
+| `.\dev.ps1 run` | تشغيل اختياري من التيرمنال للأربع notebooks بالترتيب. |
 
 ### ترتيب الريبو
 
@@ -49,7 +61,7 @@ cd bigdata_fac
 
 `terminal.log` فيه خطوات التشغيل وملخص النتائج. `run.csv` فيه مسارات HDFS وبصمات ملفات BTS. لو محرك وقف في المقارنة، افتح `run.log` بتاع المحاولة تحت `benchmark/`.
 
-للتعديل والتشغيل اليدوي، نفّذ `.\dev.ps1 setup` وافتح نسخة الريبو في محرّر بيدعم Jupyter. اختار kernel باسم `Python 3.12 (bigdata_fac)` أو اختار بيئة `.venv` والـkernel المسجّل فيها. عدّل الملفات تحت `notebooks/` وشغّلها بالترتيب. التشغيل اليدوي بيستخدم `results/run.csv` عشان كل مرحلة تعرف ملفات المرحلة اللي قبلها.
+في التشغيل اليدوي، هتشوف الجداول والرسومات تحت الخلايا اللي طلّعتها. المراحل بتستخدم `results/run.csv` عشان كل مرحلة تلاقي ملفات المرحلة اللي قبلها.
 
 - [تقرير المشروع](Flight_Delay_Analysis_Report.pdf) فيه التحليل ومقارنة الأداء وتقييم النموذجين من تشغيل Ubuntu وقت إعداد التقرير.
 - [أرشيف الأدلة](flight-delay-evidence.zip) فيه النوتبوكس والـ logs من آخر تشغيل جوّه `latest/`. تشغيل التقرير موجود في جذر الأرشيف. أوقات المقارنة ممكن تختلف بين التشغيلين.
