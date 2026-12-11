@@ -157,10 +157,25 @@ OriginDescription STRING
 
 
 def read_clean_flights(spark, path):
-    return (
-        spark.read.schema(CLEAN_FLIGHT_SCHEMA).option("header", True).option("enforceSchema", False)
-        .option("escape", '"').option("multiLine", True).option("mode", "FAILFAST").csv(path)
+    from pyspark.sql.types import StringType, StructField, StructType
+
+    reader = (
+        spark.read.option("header", True).option("enforceSchema", False)
+        .option("escape", '"').option("multiLine", True).option("mode", "FAILFAST")
     )
+    # Month is a directory partition. Use the file header for the order of all other fields.
+    columns = reader.csv(path).columns
+    typed_fields = {field.name: field for field in StructType.fromDDL(CLEAN_FLIGHT_SCHEMA)}
+    missing = typed_fields.keys() - set(columns)
+    if missing:
+        raise ValueError(f"Clean flight CSV is missing required columns: {', '.join(sorted(missing))}")
+    extra_types = {field.name: field for field in StructType.fromDDL("Year INT, CRSDepTime INT, CRSArrTime INT")}
+    typed_fields.update(extra_types)
+    schema = StructType([
+        typed_fields.get(name, StructField(name, StringType()))
+        for name in columns if name != "Month"
+    ])
+    return reader.schema(schema).csv(path)
 
 
 SPARK_SETTINGS = {
