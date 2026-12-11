@@ -1,8 +1,10 @@
 import sys
 
-# One departure row in, one count pair out. The key is airport:hour so two hours stay distinct.
-
-for line in sys.stdin:
-    airport_id, scheduled_hour, delayed = line.rstrip("\n").split(",")
-    # Hadoop Streaming takes the key from the first tab-delimited field.
-    print(f"{airport_id}:{scheduled_hour}\t1\t{delayed}")
+for raw_line in sys.stdin:
+    line = raw_line.strip()
+    if not line:
+        continue
+    airport_id, scheduled_hour, delayed_text = line.split(",")
+    delayed = int(delayed_text)
+    ontime = 1 - delayed
+    print(f"{airport_id}:{scheduled_hour}\t1\t{delayed}\t{ontime}")

@@ -1,4 +1,4 @@
-"""Shared runtime for the four notebooks and their benchmark processes."""
+"""Shared runtime for the project notebooks."""
 
 import argparse
 import csv
@@ -55,15 +55,13 @@ def load_run():
     with (results_dir() / "run.csv").open(encoding="utf-8", newline="") as source:
         rows = csv.reader(source)
         next(rows)
-        for kind, name, path, digest, departures, delayed in rows:
+        for kind, name, path, digest, *_ in rows:
             if kind == "root":
                 record.update(root=path, run_id=name)
             elif kind == "source":
                 record["sources"][name] = {"hdfs_file": path, "csv_sha256": digest}
             elif kind == "clean":
                 record["clean_path"] = path
-            elif kind == "benchmark":
-                record.setdefault("staged", {})[name] = (path, (int(departures), int(delayed)))
     return record
 
 
@@ -79,8 +77,6 @@ def save_run(record):
             writer.writerow(("source", name, source["hdfs_file"], source["csv_sha256"], "", ""))
         if "clean_path" in record:
             writer.writerow(("clean", "", record["clean_path"], "", "", ""))
-        for name, (path, totals) in record.get("staged", {}).items():
-            writer.writerow(("benchmark", name, path, "", *totals))
     temporary.replace(directory / "run.csv")
 
 
@@ -114,12 +110,6 @@ def hadoop_command(main_class, *arguments):
 
 def hdfs_command(*arguments):
     return hadoop_command("org.apache.hadoop.fs.FsShell", *arguments)
-
-
-def streaming_command(*arguments):
-    home = Path(os.environ.get("HADOOP_HOME") or DEFAULT_HADOOP_HOME)
-    jar = home / "share/hadoop/tools/lib/hadoop-streaming-3.5.0.jar"
-    return hadoop_command("org.apache.hadoop.util.RunJar", str(jar), *arguments)
 
 
 def hdfs_root():
@@ -217,52 +207,6 @@ def spark_session(name):
     return spark
 
 
-# Benchmark subprocesses
-BENCHMARK_KEYS = ["airport_id", "scheduled_hour"]
-BENCHMARK_COLUMNS = [*BENCHMARK_KEYS, "departures", "delayed"]
-
-
-def pandas_counts(source, output):
-    import pandas as pd
-
-    rows = pd.read_csv(
-        source, header=None, names=[*BENCHMARK_KEYS, "delayed"],
-        dtype={"airport_id": "int32", "scheduled_hour": "int8", "delayed": "int8"},
-    )
-    counts = rows.groupby(BENCHMARK_KEYS, as_index=False).agg(
-        departures=("delayed", "size"), delayed=("delayed", "sum"),
-    )
-    counts.to_csv(output, index=False, header=False)
-
-
-def input_pair(line):
-    airport, hour, delayed = map(int, line.split(","))
-    return (airport, hour), (1, delayed)
-
-
-def spark_counts(engine, source, output):
-    from pyspark.sql import functions as F
-
-    spark = spark_session(f"bigdata_fac-{engine}")
-    try:
-        print("YARN", spark.sparkContext.applicationId, flush=True)
-        if engine == "Spark RDD":
-            pairs = spark.sparkContext.textFile(source).map(input_pair)
-            counts = pairs.reduceByKey(lambda left, right: (left[0] + right[0], left[1] + right[1]))
-            counts.map(lambda row: ",".join(map(str, row[0] + row[1]))).saveAsTextFile(output)
-        else:
-            departures = (
-                spark.read.schema("airport_id INT, scheduled_hour INT, delayed INT")
-                .option("mode", "FAILFAST").csv(source)
-            )
-            counts = departures.groupBy(*BENCHMARK_KEYS).agg(
-                F.count("*").alias("departures"), F.sum("delayed").alias("delayed"),
-            )
-            counts.select(*BENCHMARK_COLUMNS).write.csv(output)
-    finally:
-        spark.stop()
-
-
 # Notebook execution
 NOTEBOOKS = (
     "01_data_ingestion.ipynb",
@@ -325,15 +269,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("notebooks")
-    benchmark = commands.add_parser("benchmark")
-    benchmark.add_argument("engine", choices=("Pandas", "Spark RDD", "Spark DataFrame"))
-    benchmark.add_argument("source")
-    benchmark.add_argument("output")
     args = parser.parse_args()
     require_project_kernel()
     if args.command == "notebooks":
         run_notebooks()
-    elif args.engine == "Pandas":
-        pandas_counts(args.source, args.output)
-    else:
-        spark_counts(args.engine, args.source, args.output)

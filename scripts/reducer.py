@@ -1,17 +1,23 @@
 import sys
 from itertools import groupby
 
-# Sum both counts for one airport:hour key. The combiner uses this same script.
-
-records = (line.rstrip("\n").split("\t") for line in sys.stdin)
 write_csv = sys.argv[1:] == ["--csv"]
-for key, group in groupby(records, key=lambda row: row[0]):
-    departures = 0
-    delayed = 0
-    for _, departure_count, delay_count in group:
-        departures += int(departure_count)
-        delayed += int(delay_count)
+records = (
+    raw_line.rstrip("\r\n").split("\t")
+    for raw_line in sys.stdin
+    if raw_line.strip()
+)
+
+for key, group in groupby(records, key=lambda fields: fields[0]):
+    total_flights = 0
+    delayed_flights = 0
+    ontime_flights = 0
+    for _, total_text, delayed_text, ontime_text in group:
+        total_flights += int(total_text)
+        delayed_flights += int(delayed_text)
+        ontime_flights += int(ontime_text)
     if write_csv:
-        print(f"{key.replace(':', ',')}\t{departures},{delayed}")
+        airport_id, scheduled_hour = key.split(":")
+        print(f"{airport_id},{scheduled_hour}\t{total_flights},{delayed_flights},{ontime_flights}")
     else:
-        print(f"{key}\t{departures}\t{delayed}")
+        print(f"{key}\t{total_flights}\t{delayed_flights}\t{ontime_flights}")
