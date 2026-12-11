@@ -40,33 +40,35 @@ Use the January–April 2024 monthly CSVs from BTS Reporting Carrier On-Time Per
 
 Store the dataset under `/user/<windows-user>/bigdata_fac/bts/` in HDFS.
 
-Ingestion reads the four monthly CSVs and `L_AIrport_ID.csv` from `data/` in the checkout. It records their BTS URLs and local SHA-256 hashes in `run.json`. The local CSVs were exported from the monthly BTS Parquet mirror. The airport lookup is the mirrored BTS lookup saved as UTF-8. [Flight data mirror](https://huggingface.co/datasets/rwcitek/bts) · [Airport lookup mirror](https://github.com/mhammadhasan123s/bts-flight-delay-analysis/blob/main/data/lookup/L_AIRPORT_ID.csv)
+Ingestion reads the four monthly CSVs and `L_AIrport_ID.csv` from `data/` in the checkout. It records their HDFS paths and local SHA-256 hashes in `run.csv`. The airport lookup is saved as UTF-8. [Flight data mirror](https://huggingface.co/datasets/rwcitek/bts) · [Airport lookup mirror](https://github.com/mhammadhasan123s/bts-flight-delay-analysis/blob/main/data/lookup/L_AIRPORT_ID.csv)
 
 | Subdirectory | Format and purpose |
 | --- | --- |
 | `raw/2024/<month>/` | Original extracted BTS CSV for each month. |
 | `reference/` | BTS airport lookup CSV keyed by airport ID. |
-| `clean/` | Typed Parquet for analysis and modeling. |
-| `benchmark/input/` | Headerless TSV files shared by the four benchmark implementations. |
+| `clean/` | CSVs with headers, partitioned by month and read with a fixed Spark schema. |
+| `benchmark/input/` | Headerless CSV files shared by the four benchmark implementations. |
 | `benchmark/output/` | Aggregates from Hadoop and Spark jobs. |
 
 ## Data processing and visualization
 
 1. Read the monthly CSVs with a PySpark DataFrame and an explicit schema. Check duplicate records, missing keys and labels, schedule times, delay flags, and extreme values.
 2. Derive the local scheduled departure and arrival hours from `CRSDepTime` and `CRSArrTime`. Map `2400` to hour zero. Keep cancellation and diversion flags for analysis.
-3. Left-join the airport lookup on `OriginAirportID`. Write the cleaned data to Parquet.
+3. Left-join the airport lookup on `OriginAirportID`. Write the cleaned data to CSV.
 4. Run the same Spark SQL query by month, local departure hour, airport, and carrier. Plot the rates with Plotly and show the flight counts used to interpret them.
 
 ## Performance benchmark
 
-Use one task for all four implementations. Group eligible departures by origin airport ID and local scheduled departure hour. Compute the total departures and the number with `DepDel15 = 1`. Export one TSV row per non-cancelled departure with a valid airport ID, scheduled hour, and delay flag.
+Use one task for all four implementations. Group eligible departures by origin airport ID and local scheduled departure hour. Compute the total departures and the number with `DepDel15 = 1`. Export one CSV row per non-cancelled departure with a valid airport ID, scheduled hour, and delay flag.
 
 | Engine | Implementation |
 | --- | --- |
-| Pandas | Read a byte-identical local copy of the TSV and aggregate with `groupby`. |
-| Hadoop Streaming MapReduce | Read the TSV from HDFS. Use `scripts/mapper.py` to emit count pairs and `scripts/reducer.py` to sum them by key. Use the same addition for the combiner. |
-| PySpark RDDs | Read the TSV from HDFS and aggregate pairs with `reduceByKey`. |
-| PySpark DataFrames | Read the TSV from HDFS and aggregate with `groupBy` and `agg`. Use Spark SQL for an equivalent query if needed. |
+| Pandas | Read a byte-identical local copy of the CSV and aggregate with `groupby`. |
+| Hadoop Streaming MapReduce | Read the CSV from HDFS. Use `scripts/mapper.py` to emit count pairs and `scripts/reducer.py` to sum them by key. Use the same addition for the combiner. |
+| PySpark RDDs | Read the CSV from HDFS and aggregate pairs with `reduceByKey`. |
+| PySpark DataFrames | Read the CSV from HDFS and aggregate with `groupBy` and `agg`. Use Spark SQL for an equivalent query if needed. |
+
+All four engines write headerless CSV rows in the same order of fields: airport ID, scheduled hour, departures, delayed departures.
 
 Time January alone and January through March. Run each input twice and rotate the engine order in the second trial. Warm each engine's input before timing. The timer starts when the process launches and ends when the process returns with its output written. Compare both counts for every airport and hour before reporting the times. [Hadoop Streaming](https://hadoop.apache.org/docs/r3.5.0/hadoop-streaming/HadoopStreaming.html)
 
@@ -100,19 +102,19 @@ Use scheduled flights as the denominator for cancellation rates and eligible fli
 
 ### Hadoop Streaming keys
 
-Verify that two hours at the same airport produce two distinct keys. Streaming splits mapper output at the first tab by default. Make the combiner sum both counts and preserve the mapper's output format. [Hadoop Streaming](https://hadoop.apache.org/docs/r3.5.0/hadoop-streaming/HadoopStreaming.html)
+Verify that two hours at the same airport produce two distinct keys. Streaming splits mapper output at the first tab by default. The combiner sums both counts and preserves that format. The reducer and Hadoop's output separator produce four comma-separated fields in the final file. [Hadoop Streaming](https://hadoop.apache.org/docs/r3.5.0/hadoop-streaming/HadoopStreaming.html)
 
 ### Resource constraints
 
-Hadoop, Spark, and Python share the Windows host's memory. Check free disk for staging, Parquet, and shuffle files. Start with a small input and bring only small aggregates into Python for charts. If Pandas needs a sample, run all four engines on that same sample. [Spark memory settings](https://spark.apache.org/docs/4.3.0/configuration.html#application-properties) · [PySpark `toPandas`](https://spark.apache.org/docs/4.3.0/api/python/reference/pyspark.sql/api/pyspark.sql.DataFrame.toPandas.html)
+Hadoop, Spark, and Python share the Windows host's memory. Check free disk for staged CSV and shuffle files. Start with a small input and bring only small aggregates into Python for charts. If Pandas needs a sample, run all four engines on that same sample. [Spark memory settings](https://spark.apache.org/docs/4.3.0/configuration.html#application-properties) · [PySpark `toPandas`](https://spark.apache.org/docs/4.3.0/api/python/reference/pyspark.sql/api/pyspark.sql.DataFrame.toPandas.html)
 
 ### Reproducibility
 
-Use `.\dev.ps1 doctor` for the runtime versions and cluster health. Each run keeps the HDFS paths and BTS checksums in `run.json`. Each notebook gets a fresh kernel and saves its results below the code that produced them. `terminal.log` records the steps and summaries. The notebook `.log` files and the benchmark `run.log` files retain the engine diagnostics. [Spark on YARN](https://spark.apache.org/docs/4.3.0/running-on-yarn.html) · [Faculty project brief](./BDAFinal_Project.pdf)
+Use `.\dev.ps1 doctor` for the runtime versions and cluster health. Each run keeps the HDFS paths and BTS checksums in `run.csv`. Each notebook gets a fresh kernel and saves its results below the code that produced them. `terminal.log` records the steps and summaries. The notebook `.log` files and the benchmark `run.log` files retain the engine diagnostics. [Spark on YARN](https://spark.apache.org/docs/4.3.0/running-on-yarn.html) · [Faculty project brief](./BDAFinal_Project.pdf)
 
 ### HDFS data consistency
 
-Confirm the HDFS URI and YARN application for each distributed run. Check staged file names and row counts by month. Compute SHA-256 on the bytes from `hdfs dfs -cat` and match it to the local benchmark TSV. Use a fresh output path per run and read it after the job succeeds. [Hadoop filesystem shell](https://hadoop.apache.org/docs/r3.5.0/hadoop-project-dist/hadoop-common/FileSystemShell.html) · [Hadoop output paths](https://hadoop.apache.org/docs/current/api/org/apache/hadoop/mapreduce/lib/output/FileOutputFormat.html)
+Confirm the HDFS URI and YARN application for each distributed run. Check staged file names and row counts by month. Compute SHA-256 on the bytes from `hdfs dfs -cat` and match it to the local benchmark CSV. Use a fresh output path per run and read it after the job succeeds. [Hadoop filesystem shell](https://hadoop.apache.org/docs/r3.5.0/hadoop-project-dist/hadoop-common/FileSystemShell.html) · [Hadoop output paths](https://hadoop.apache.org/docs/current/api/org/apache/hadoop/mapreduce/lib/output/FileOutputFormat.html)
 
 ### ML evaluation
 

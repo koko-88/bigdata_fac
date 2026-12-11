@@ -1,16 +1,32 @@
-#Requires -Version 7.2
 param([string]$Action = 'run')
 
 $ErrorActionPreference = 'Stop'
-$PSNativeCommandUseErrorActionPreference = $false
 
 if ($Action -in @('help', '-h', '--help', '-?')) {
-    Write-Host 'Usage: .\dev.ps1 [hadoop | python | setup | doctor | run]'
+    Write-Host 'Usage: .\dev.ps1 [hdfs | hadoop | python | setup | doctor | run]'
     return
 }
-if ($Action -notin @('hadoop', 'python', 'setup', 'doctor', 'run')) {
+if ($Action -notin @('hdfs', 'hadoop', 'python', 'setup', 'doctor', 'run')) {
     throw "Unknown command '$Action'. Run .\dev.ps1 --help."
 }
+if ($PSVersionTable.PSVersion -lt [version]'7.2') {
+    $candidates = @(
+        (Get-Command pwsh.exe -CommandType Application -All -ErrorAction SilentlyContinue).Source
+        (Join-Path $env:ProgramFiles 'PowerShell/7/pwsh.exe')
+        (Join-Path $env:USERPROFILE '.cache/codex-runtimes/codex-primary-runtime/dependencies/native/powershell/pwsh.exe')
+    )
+    foreach ($pwshPath in ($candidates | Select-Object -Unique)) {
+        if (-not $pwshPath -or -not (Test-Path -LiteralPath $pwshPath -PathType Leaf)) { continue }
+        $version = & $pwshPath -NoProfile -NonInteractive -Command '$PSVersionTable.PSVersion.ToString()' 2>$null
+        if ($LASTEXITCODE -ne 0 -or -not $version -or [version]$version -lt [version]'7.2') { continue }
+        Write-Host "Continuing in PowerShell $version."
+        & $pwshPath -NoProfile -File $PSCommandPath $Action
+        exit $LASTEXITCODE
+    }
+    throw 'Install PowerShell 7.2 or later and run this command again.'
+}
+$PSNativeCommandUseErrorActionPreference = $false
+
 if (-not $IsWindows -or [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64') {
     throw 'Use PowerShell 7 on Windows x64.'
 }
@@ -247,16 +263,45 @@ function Invoke-Hadoop([string]$main, [string[]]$arguments, [int]$timeout = 0) {
     }
 }
 
-function Start-HadoopDaemon([string]$name, [string]$main) {
+function Test-HadoopDaemon([string]$name) {
     $record = Join-Path $pidDir "$name.json"
-    if (Test-Path -LiteralPath $record) {
-        $saved = Get-Content -LiteralPath $record -Raw | ConvertFrom-Json
-        $process = Get-Process -Id $saved.id -ErrorAction SilentlyContinue
-        if ($process -and $process.ProcessName -eq 'java' -and $process.StartTime.ToUniversalTime().Ticks -eq [long]$saved.started) { return }
+    if (-not (Test-Path -LiteralPath $record -PathType Leaf)) { return $false }
+    $saved = Get-Content -LiteralPath $record -Raw | ConvertFrom-Json
+    $process = Get-Process -Id $saved.id -ErrorAction SilentlyContinue
+    return ($process -and $process.ProcessName -eq 'java' -and
+        $process.StartTime.ToUniversalTime().Ticks -eq [long]$saved.started)
+}
+
+function Test-SymbolicLinkPrivilege {
+    return [bool](whoami.exe /priv | Select-String 'SeCreateSymbolicLinkPrivilege')
+}
+
+function Start-HadoopAsAdministrator {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+    if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw 'This administrator account lacks the Windows Create symbolic links user right required by YARN NodeManager.'
     }
-    if ($name -eq 'nodemanager' -and -not (whoami.exe /priv | Select-String 'SeCreateSymbolicLinkPrivilege')) {
-        throw 'YARN NodeManager needs the Windows Create symbolic links user right. Open PowerShell as Administrator and run .\dev.ps1 hadoop once.'
+
+    Write-Host 'YARN NodeManager needs the Windows Create symbolic links user right. Approve the Windows prompt to start Hadoop.'
+    $arguments = @('-NoProfile', '-File', ('"' + $PSCommandPath + '"'), 'hadoop')
+    $process = Start-Process -FilePath (Join-Path $PSHOME 'pwsh.exe') -Verb RunAs -ArgumentList $arguments `
+        -WorkingDirectory $PSScriptRoot -PassThru
+    try {
+        $process.WaitForExit()
+        if ($process.ExitCode -ne 0) { throw "Administrator Hadoop startup exited with code $($process.ExitCode). Check $logs." }
+    } finally {
+        $process.Dispose()
     }
+    Write-Host 'HDFS and YARN are ready.'
+}
+
+function Start-HadoopDaemon([string]$name, [string]$main) {
+    if (Test-HadoopDaemon $name) { return }
+    if ($name -eq 'nodemanager' -and -not (Test-SymbolicLinkPrivilege)) {
+        throw 'YARN NodeManager cannot start without the Windows Create symbolic links user right.'
+    }
+    $record = Join-Path $pidDir "$name.json"
     $arguments = (Get-HadoopArguments $main @()) | ForEach-Object { '"' + $_ + '"' }
     $process = Start-Process -FilePath (Join-Path $env:JAVA_HOME 'bin/java.exe') -ArgumentList $arguments `
         -WorkingDirectory (Split-Path -Parent $state) -WindowStyle Hidden -PassThru `
@@ -266,19 +311,22 @@ function Start-HadoopDaemon([string]$name, [string]$main) {
     [IO.File]::Move("$record.new", $record, $true)
 }
 
-function Get-ClusterStatus {
+function Get-ClusterStatus([bool]$hdfsOnly = $false) {
     $admin = 'org.apache.hadoop.hdfs.tools.DFSAdmin'
     $safeMode = Invoke-Hadoop $admin @('-safemode', 'get') 20 | Select-String 'Safe mode is OFF'
     $dataNodes = Invoke-Hadoop $admin @('-report', '-live') 20 | Select-String 'Live datanodes \([1-9][0-9]*\)'
-    $nodes = Invoke-Hadoop 'org.apache.hadoop.yarn.client.cli.NodeCLI' @('-list', '-states', 'RUNNING') 20 |
-        Select-String 'Total Nodes:\s*[1-9][0-9]*'
-    if (-not ($safeMode -and $dataNodes -and $nodes)) { throw 'HDFS or YARN is not ready.' }
+    if (-not ($safeMode -and $dataNodes)) { throw 'HDFS is not ready. It needs safe mode OFF and a live DataNode.' }
+    if (-not $hdfsOnly) {
+        $nodes = Invoke-Hadoop 'org.apache.hadoop.yarn.client.cli.NodeCLI' @('-list', '-states', 'RUNNING') 20 |
+            Select-String 'Total Nodes:\s*[1-9][0-9]*'
+        if (-not $nodes) { throw 'YARN is not ready.' }
+    }
     $safeMode.Line
     $dataNodes.Line
-    $nodes.Line
+    if (-not $hdfsOnly) { $nodes.Line }
 }
 
-function Start-ProjectCluster {
+function Start-ProjectCluster([bool]$hdfsOnly) {
     if ($managed) {
         New-Item -ItemType Directory -Path $logs, $pidDir -Force | Out-Null
         $metadata = Join-Path $state 'data/dfs/name/current/VERSION'
@@ -290,11 +338,16 @@ function Start-ProjectCluster {
             try { Invoke-Hadoop $services.namenode @('-format', '-nonInteractive') *> $formatLog }
             catch { throw "NameNode initialization failed. See $formatLog." }
         }
-        foreach ($service in $services.GetEnumerator()) { Start-HadoopDaemon $service.Key $service.Value }
+        Start-HadoopDaemon 'namenode' $services.namenode
+        Start-HadoopDaemon 'datanode' $services.datanode
+        if (-not $hdfsOnly) {
+            Start-HadoopDaemon 'resourcemanager' $services.resourcemanager
+            Start-HadoopDaemon 'nodemanager' $services.nodemanager
+        }
     }
     $timer = [Diagnostics.Stopwatch]::StartNew()
     do {
-        try { Get-ClusterStatus; return } catch { $failure = $_ }
+        try { Get-ClusterStatus $hdfsOnly; return } catch { $failure = $_ }
         Start-Sleep -Seconds 3
     } while ($managed -and $timer.Elapsed.TotalSeconds -lt 120)
     throw "Cluster unavailable. $failure Check $logs."
@@ -319,6 +372,35 @@ function Test-ProjectPackages {
     return $LASTEXITCODE -eq 0
 }
 
+function Register-ProjectScripts {
+    $previous = $env:BIGDATA_SCRIPTS_DIR
+    try {
+        $env:BIGDATA_SCRIPTS_DIR = $scripts
+        Invoke-Checked $python @('-c', @'
+import os, sysconfig
+from pathlib import Path
+site = Path(sysconfig.get_path("purelib"))
+site.joinpath("bigdata_fac.pth").write_text(os.environ["BIGDATA_SCRIPTS_DIR"] + "\n", encoding="ascii")
+site.joinpath("pipeline.py").write_text(
+    "import importlib.util, sys\n"
+    "from pathlib import Path\n"
+    "_source = Path(__file__).resolve().parents[3] / \"scripts\" / \"pipeline.py\"\n"
+    "if not _source.is_file():\n"
+    "    raise ModuleNotFoundError(f\"No module named 'pipeline' ({_source})\")\n"
+    "_spec = importlib.util.spec_from_file_location(__name__, _source)\n"
+    "if _spec is None or _spec.loader is None:\n"
+    "    raise ModuleNotFoundError(f\"No module named 'pipeline' ({_source})\")\n"
+    "_module = importlib.util.module_from_spec(_spec)\n"
+    "sys.modules[__name__] = _module\n"
+    "_spec.loader.exec_module(_module)\n",
+    encoding="ascii",
+)
+'@)
+    } finally {
+        if ($null -eq $previous) { Remove-Item Env:BIGDATA_SCRIPTS_DIR } else { $env:BIGDATA_SCRIPTS_DIR = $previous }
+    }
+}
+
 function Check-ProjectPython {
     if (-not (Test-Path -LiteralPath $python -PathType Leaf)) { throw 'Run .\dev.ps1 python first.' }
     Invoke-Checked $python @('-c', 'from pipeline import require_project_kernel; require_project_kernel()')
@@ -329,6 +411,7 @@ function Install-ProjectPython {
     if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
         Invoke-Checked (Find-Python312) @('-m', 'venv', $venv)
     }
+    Register-ProjectScripts
     Check-ProjectPython
     if (-not (Test-ProjectPackages)) {
         Invoke-Checked $python (@('-m', 'pip', '--disable-pip-version-check', 'install') + $packages)
@@ -368,6 +451,12 @@ try {
         return
     }
 
+    if ($managed -and $Action -in @('hadoop', 'setup', 'run') -and
+        -not (Test-HadoopDaemon 'nodemanager') -and -not (Test-SymbolicLinkPrivilege)) {
+        Start-HadoopAsAdministrator
+        if ($Action -eq 'hadoop') { return }
+    }
+
     New-Item -ItemType Directory -Path $state -Force | Out-Null
     if ((Get-Item -LiteralPath $state).Attributes -band [IO.FileAttributes]::ReparsePoint) {
         throw '.dev must be a directory inside the checkout.'
@@ -381,8 +470,8 @@ try {
             Set-ProjectJava $false
             Set-ProjectHadoop $false
         }
-        if ($Action -ne 'hadoop') { Install-ProjectPython }
-        if ($Action -ne 'python') { Start-ProjectCluster }
+        if ($Action -notin @('hdfs', 'hadoop')) { Install-ProjectPython }
+        if ($Action -ne 'python') { Start-ProjectCluster ($Action -eq 'hdfs') }
     } finally {
         $lock.Dispose()
     }

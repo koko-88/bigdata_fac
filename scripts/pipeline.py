@@ -1,8 +1,8 @@
 """Shared runtime for the four notebooks and their benchmark processes."""
 
 import argparse
+import csv
 import hashlib
-import json
 import os
 import subprocess
 import sys
@@ -18,7 +18,6 @@ PROJECT_ROOT = SCRIPTS_DIR.parent
 
 
 # Dataset and run state
-BTS = "https://transtats.bts.gov"
 AIRPORT_FILE = "L_AIrport_ID.csv"
 MONTHS = (1, 2, 3, 4)
 HEADER = """
@@ -52,25 +51,63 @@ def results_dir():
 
 
 def load_run():
-    return json.loads((results_dir() / "run.json").read_text(encoding="utf-8"))
+    record = {"sources": {}}
+    with (results_dir() / "run.csv").open(encoding="utf-8", newline="") as source:
+        rows = csv.reader(source)
+        next(rows)
+        for kind, name, path, digest, departures, delayed in rows:
+            if kind == "root":
+                record.update(root=path, run_id=name)
+            elif kind == "source":
+                record["sources"][name] = {"hdfs_file": path, "csv_sha256": digest}
+            elif kind == "clean":
+                record["clean_path"] = path
+            elif kind == "benchmark":
+                record.setdefault("staged", {})[name] = (path, (int(departures), int(delayed)))
+    return record
 
 
 def save_run(record):
     directory = results_dir()
     directory.mkdir(parents=True, exist_ok=True)
-    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as target:
+    with NamedTemporaryFile(mode="w", encoding="utf-8", newline="", dir=directory, delete=False) as target:
         temporary = Path(target.name)
-        json.dump(record, target, indent=2)
-    temporary.replace(directory / "run.json")
+        writer = csv.writer(target)
+        writer.writerow(("kind", "name", "path", "sha256", "departures", "delayed"))
+        writer.writerow(("root", record["run_id"], record["root"], "", "", ""))
+        for name, source in record["sources"].items():
+            writer.writerow(("source", name, source["hdfs_file"], source["csv_sha256"], "", ""))
+        if "clean_path" in record:
+            writer.writerow(("clean", "", record["clean_path"], "", "", ""))
+        for name, (path, totals) in record.get("staged", {}).items():
+            writer.writerow(("benchmark", name, path, "", *totals))
+    temporary.replace(directory / "run.csv")
 
 
 # HDFS
+DEFAULT_HADOOP_HOME = PROJECT_ROOT / ".dev/hadoop-3.5.0"
+
+
 def hadoop_command(main_class, *arguments):
-    home = Path(os.environ["HADOOP_HOME"])
-    java = Path(os.environ["JAVA_HOME"]) / "bin" / "java.exe"
+    home = Path(os.environ.get("HADOOP_HOME") or DEFAULT_HADOOP_HOME)
+    java = Path(os.environ.get("JAVA_HOME") or PROJECT_ROOT / ".dev/jdk-17") / "bin/java.exe"
+    if not java.is_file():
+        raise FileNotFoundError(f"Java is missing at {java}. Run .\\dev.ps1 setup or set JAVA_HOME.")
+
+    classpath = os.environ.get("BIGDATA_HADOOP_CLASSPATH")
+    if not classpath:
+        conf = Path(os.environ.get("HADOOP_CONF_DIR") or home / "etc/hadoop")
+        if not (conf / "core-site.xml").is_file():
+            raise FileNotFoundError(f"Hadoop configuration is missing at {conf}. Run .\\dev.ps1 setup.")
+        entries = [str(conf)]
+        for component in ("common", "hdfs", "yarn", "mapreduce"):
+            folder = home / "share/hadoop" / component
+            entries.extend((str(folder), str(folder / "*"), str(folder / "lib/*")))
+        classpath = os.pathsep.join(entries)
+
     return [
         str(java), "-Xmx512m", f"-Dhadoop.home.dir={home}",
-        f"-Djava.library.path={home / 'bin'}", "-cp", os.environ["BIGDATA_HADOOP_CLASSPATH"],
+        f"-Djava.library.path={home / 'bin'}", "-cp", classpath,
         main_class, *arguments,
     ]
 
@@ -80,7 +117,8 @@ def hdfs_command(*arguments):
 
 
 def streaming_command(*arguments):
-    jar = Path(os.environ["HADOOP_HOME"]) / "share/hadoop/tools/lib/hadoop-streaming-3.5.0.jar"
+    home = Path(os.environ.get("HADOOP_HOME") or DEFAULT_HADOOP_HOME)
+    jar = home / "share/hadoop/tools/lib/hadoop-streaming-3.5.0.jar"
     return hadoop_command("org.apache.hadoop.util.RunJar", str(jar), *arguments)
 
 
@@ -110,6 +148,21 @@ def hdfs_hash(path):
 
 
 # Project Python and Spark on YARN
+CLEAN_FLIGHT_SCHEMA = """
+OriginAirportID INT, FlightDate DATE, Reporting_Airline STRING, DestAirportID INT, FlightDay INT,
+Cancelled INT, Diverted INT, DepDel15 INT, ArrDel15 INT, DepDelay DOUBLE, ArrDelay DOUBLE, TaxiOut DOUBLE,
+Distance DOUBLE, CRSElapsedTime DOUBLE, CRSDepMinute INT, CRSArrMinute INT, CRSDepHour INT, CRSArrHour INT,
+OriginDescription STRING
+"""
+
+
+def read_clean_flights(spark, path):
+    return (
+        spark.read.schema(CLEAN_FLIGHT_SCHEMA).option("header", True).option("enforceSchema", False)
+        .option("escape", '"').option("multiLine", True).option("mode", "FAILFAST").csv(path)
+    )
+
+
 SPARK_SETTINGS = {
     "spark.submit.deployMode": "client",
     "spark.yarn.submit.file.replication": "1",
@@ -158,17 +211,17 @@ def pandas_counts(source, output):
     import pandas as pd
 
     rows = pd.read_csv(
-        source, sep="\t", header=None, names=[*BENCHMARK_KEYS, "delayed"],
+        source, header=None, names=[*BENCHMARK_KEYS, "delayed"],
         dtype={"airport_id": "int32", "scheduled_hour": "int8", "delayed": "int8"},
     )
     counts = rows.groupby(BENCHMARK_KEYS, as_index=False).agg(
         departures=("delayed", "size"), delayed=("delayed", "sum"),
     )
-    counts.to_csv(output, sep="\t", index=False, header=False)
+    counts.to_csv(output, index=False, header=False)
 
 
 def input_pair(line):
-    airport, hour, delayed = map(int, line.split("\t"))
+    airport, hour, delayed = map(int, line.split(","))
     return (airport, hour), (1, delayed)
 
 
@@ -181,16 +234,16 @@ def spark_counts(engine, source, output):
         if engine == "Spark RDD":
             pairs = spark.sparkContext.textFile(source).map(input_pair)
             counts = pairs.reduceByKey(lambda left, right: (left[0] + right[0], left[1] + right[1]))
-            counts.map(lambda row: "\t".join(map(str, row[0] + row[1]))).saveAsTextFile(output)
+            counts.map(lambda row: ",".join(map(str, row[0] + row[1]))).saveAsTextFile(output)
         else:
             departures = (
                 spark.read.schema("airport_id INT, scheduled_hour INT, delayed INT")
-                .option("sep", "\t").option("mode", "FAILFAST").csv(source)
+                .option("mode", "FAILFAST").csv(source)
             )
             counts = departures.groupBy(*BENCHMARK_KEYS).agg(
                 F.count("*").alias("departures"), F.sum("delayed").alias("delayed"),
             )
-            counts.select(*BENCHMARK_COLUMNS).write.option("sep", "\t").csv(output)
+            counts.select(*BENCHMARK_COLUMNS).write.csv(output)
     finally:
         spark.stop()
 

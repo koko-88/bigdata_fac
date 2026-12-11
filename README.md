@@ -43,13 +43,13 @@ cd bigdata_fac
 | الـnotebook | بتعمل إيه؟ |
 | --- | --- |
 | [تحميل البيانات](notebooks/01_data_ingestion.ipynb) | تقرأ CSV من `data/` وتخزّنها في HDFS. |
-| [تنظيف البيانات وتحليلها](notebooks/02_data_processing_eda.ipynb) | تنظّف البيانات وتطلع جداول ورسومات التأخّر والإلغاء. |
-| [مقارنة الأداء](notebooks/03_performance_benchmark.ipynb) | تقارن Pandas وHadoop MapReduce وSpark RDDs وSpark DataFrames على نفس المدخلات. |
+| [تنظيف البيانات وتحليلها](notebooks/02_data_processing_eda.ipynb) | تحفظ الداتا المتنضفة في CSV وتطلع جداول ورسومات التأخّر والإلغاء. |
+| [مقارنة الأداء](notebooks/03_performance_benchmark.ipynb) | تقارن Pandas وHadoop MapReduce وSpark RDDs وSpark DataFrames على نفس CSV وتكتب نتائج العدّ في CSV. |
 | [التنبؤ بتأخّر الوصول](notebooks/04_machine_learning.ipynb) | تدرّب النموذجين وتقارنهم بقاعدة التنبؤ الأساسية على بيانات أبريل. |
 
-`terminal.log` فيه خطوات التشغيل وملخص النتائج. `run.json` فيه مسارات HDFS وبصمات ملفات BTS. لو محرك وقف في المقارنة، افتح `run.log` بتاع المحاولة تحت `benchmark/`.
+`terminal.log` فيه خطوات التشغيل وملخص النتائج. `run.csv` فيه مسارات HDFS وبصمات ملفات BTS. لو محرك وقف في المقارنة، افتح `run.log` بتاع المحاولة تحت `benchmark/`.
 
-للتعديل والتشغيل اليدوي، نفّذ `.\dev.ps1 setup` وافتح نسخة الريبو في محرّر بيدعم Jupyter. اختار kernel باسم `Python 3.12 (bigdata_fac)` أو اختار بيئة `.venv` والـkernel المسجّل فيها. عدّل الملفات تحت `notebooks/` وشغّلها بالترتيب. التشغيل اليدوي بيستخدم `results/run.json` عشان كل مرحلة تعرف ملفات المرحلة اللي قبلها.
+للتعديل والتشغيل اليدوي، نفّذ `.\dev.ps1 setup` وافتح نسخة الريبو في محرّر بيدعم Jupyter. اختار kernel باسم `Python 3.12 (bigdata_fac)` أو اختار بيئة `.venv` والـkernel المسجّل فيها. عدّل الملفات تحت `notebooks/` وشغّلها بالترتيب. التشغيل اليدوي بيستخدم `results/run.csv` عشان كل مرحلة تعرف ملفات المرحلة اللي قبلها.
 
 - [تقرير المشروع](Flight_Delay_Analysis_Report.pdf) فيه التحليل ومقارنة الأداء وتقييم النموذجين من تشغيل Ubuntu وقت إعداد التقرير.
 - [أرشيف الأدلة](flight-delay-evidence.zip) فيه النوتبوكس والـ logs من آخر تشغيل جوّه `latest/`. تشغيل التقرير موجود في جذر الأرشيف. أوقات المقارنة ممكن تختلف بين التشغيلين.
