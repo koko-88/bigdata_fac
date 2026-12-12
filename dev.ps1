@@ -127,7 +127,8 @@ $pysparkVersion = '4.3.0'
 $managed = -not $env:HADOOP_CONF_DIR -or $env:HADOOP_CONF_DIR -eq (Join-Path $state "hadoop-$hadoopVersion/etc/hadoop")
 $packages = @(
     "pyspark[ml]==$pysparkVersion", 'pandas==2.3.3', 'plotly==6.6.0', 'seaborn==0.13.2',
-    'matplotlib==3.10.8', 'nbclient==0.11.0', 'ipykernel==7.4.0', 'pyarrow==23.0.1'
+    'matplotlib==3.10.8', 'nbclient==0.11.0', 'ipykernel==7.4.0', 'pyarrow==23.0.1',
+    'scikit-learn==1.10.0', 'xgboost==3.4.1', 'lightgbm==4.7.0'
 )
 $services = [ordered]@{
     namenode = 'org.apache.hadoop.hdfs.server.namenode.NameNode'

@@ -6,19 +6,19 @@ Analyze flight delays and predict at takeoff whether a flight will arrive at lea
 
 | Component | Version or configuration | Role |
 | --- | --- | --- |
-| Host | Windows x64 with PowerShell 7.2+ | Start the project tools and distributed jobs as Windows processes. |
+| Host | Windows x64 with PowerShell 7.2+ | Start the project tools and run local MapReduce and Spark jobs as Windows processes. |
 | Python | 3.12 in `.venv` | Run notebooks, Python scripts, and Spark workers. |
 | OpenJDK | 17 LTS | Run Hadoop and Spark. |
-| Apache Hadoop | 3.5.0 | Use HDFS for storage, YARN for scheduling, and Hadoop Streaming for Python MapReduce jobs. |
+| Apache Hadoop | 3.5.0 | Use HDFS for storage and Hadoop Streaming for Python MapReduce jobs. |
 | Apache Spark | 4.3.0 through PySpark | Use Spark SQL and DataFrames for analysis, RDDs and DataFrames for benchmarking, and MLlib for classification. |
 
-Run HDFS and YARN as a single-node cluster with HDFS replication set to 1. Submit Spark jobs to YARN in client mode. The driver, executors, and notebooks use the project’s Python environment.
+Run HDFS on one host with replication set to 1. Notebooks 02 and 03 submit Spark jobs to YARN when YARN has an active NodeManager; notebook 04 always runs Spark locally. When no NodeManager is active, notebooks 02 and 03 detect zero active nodes and run MapReduce and Spark locally against HDFS. The driver, workers, and notebooks use the project’s Python environment.
 
-The Windows process running NodeManager needs the `Create symbolic links` user right to prepare job files. [Hadoop on Windows](https://github.com/apache/hadoop/blob/rel/release-3.5.0/BUILDING.txt#L598)
+The Windows process running NodeManager needs the `Create symbolic links` user right to prepare job files. Local jobs do not need that right. [Hadoop on Windows](https://github.com/apache/hadoop/blob/rel/release-3.5.0/BUILDING.txt#L598)
 
-`dev.ps1` keeps installation and runtime state under `.dev/`. The launcher uses the Apache Hadoop 3.5.0 archive with a version-matched Windows native build. It checks the archives against pinned checksums. The launcher generates `core-site.xml`, `hdfs-site.xml`, and `yarn-site.xml`. The benchmark submits its Streaming job to YARN explicitly. The launcher can also connect to an existing cluster through `HADOOP_HOME` and `HADOOP_CONF_DIR`. [Apache Hadoop release](https://hadoop.apache.org/release/3.5.0.html) · [Hadoop Windows native build](https://github.com/zehelh/winutils/releases/tag/hadoop-3.5.0)
+`dev.ps1` keeps installation and runtime state under `.dev/`. The launcher uses the Apache Hadoop 3.5.0 archive with a version-matched Windows native build. It checks the archives against pinned checksums. The launcher generates `core-site.xml`, `hdfs-site.xml`, and `yarn-site.xml`. The benchmark uses YARN when an active NodeManager exists; otherwise it passes `-D mapreduce.framework.name=local` to Hadoop Streaming and runs Spark on `local[2]`. The launcher can also connect to an existing cluster through `HADOOP_HOME` and `HADOOP_CONF_DIR`. [Apache Hadoop release](https://hadoop.apache.org/release/3.5.0.html) · [Hadoop Windows native build](https://github.com/zehelh/winutils/releases/tag/hadoop-3.5.0)
 
-[Hadoop single-node setup](https://hadoop.apache.org/docs/r3.5.0/hadoop-project-dist/hadoop-common/SingleCluster.html) · [Spark on YARN](https://spark.apache.org/docs/4.3.0/running-on-yarn.html)
+[Hadoop single-node setup](https://hadoop.apache.org/docs/r3.5.0/hadoop-project-dist/hadoop-common/SingleCluster.html) · [Spark master URLs](https://spark.apache.org/docs/4.3.0/submitting-applications.html#master-urls)
 
 ## Python dependencies
 
@@ -28,7 +28,10 @@ The Windows process running NodeManager needs the `Create symbolic links` user r
 | `pandas` | 2.3.3 | Single-machine benchmark and aggregated data for charts. |
 | `plotly` | 6.6.0 | Primary visualization library. Build interactive charts with Plotly Express. [PyPI](https://pypi.org/project/plotly/6.6.0/) |
 | `seaborn` | 0.13.2 | Additional statistical charts. |
-| `matplotlib` | 3.10.8 | Seaborn dependency. |
+| `matplotlib` | 3.10.8 | Charts and model evaluation plots. |
+| `scikit-learn` | 1.10.0 | Classification metrics, confusion matrix, and ROC curve displays. |
+| `xgboost` | 3.4.1 | `SparkXGBClassifier` gradient-boosted trees on PySpark DataFrames. |
+| `lightgbm` | 4.7.0 | `LGBMClassifier` gradient-boosted trees for comparison. |
 
 Use `.\dev.ps1 setup` to prepare Hadoop and Python. Use `.\dev.ps1 doctor` to check the setup. The [project README](README.md) lists the commands.
 
@@ -36,7 +39,7 @@ Use Python's standard library in the Hadoop Streaming scripts.
 
 ## Data ingestion and HDFS
 
-Use the January–April 2024 monthly CSVs from BTS Reporting Carrier On-Time Performance. Use January–March for exploratory analysis and benchmark input. Reserve April for model evaluation. [BTS dataset](https://www.transtats.bts.gov/TableInfo.asp?QO_fu146_anzr=b0-gvzr&gnoyr_VQ=FGJ) · [Monthly archives](https://www.transtats.bts.gov/PREZIP/) · [Field dictionary and airport lookup](https://transtats.bts.gov/DL_SelectFields.aspx?QO_fu146_anzr=b0-gvzr&gnoyr_VQ=FGJ)
+Use the January–April 2024 monthly CSVs from BTS Reporting Carrier On-Time Performance. Use January–March for exploratory analysis. Use all four months for the aggregation benchmark. Reserve April as the model holdout; the benchmark uses April only as aggregation input and never trains on it. [BTS dataset](https://www.transtats.bts.gov/TableInfo.asp?QO_fu146_anzr=b0-gvzr&gnoyr_VQ=FGJ) · [Monthly archives](https://www.transtats.bts.gov/PREZIP/) · [Field dictionary and airport lookup](https://transtats.bts.gov/DL_SelectFields.aspx?QO_fu146_anzr=b0-gvzr&gnoyr_VQ=FGJ)
 
 Store the dataset under `/user/<windows-user>/bigdata_fac/bts/` in HDFS.
 
@@ -54,7 +57,7 @@ Ingestion reads the four monthly CSVs and `L_AIrport_ID.csv` from `data/` in the
 
 1. Read the monthly CSVs with a PySpark DataFrame and an explicit schema. Check duplicate records, missing keys and labels, schedule times, delay flags, and extreme values.
 2. Derive the local scheduled departure and arrival hours from `CRSDepTime` and `CRSArrTime`. Map `2400` to hour zero. Keep cancellation and diversion flags for analysis.
-3. Left-join the airport lookup on `OriginAirportID`. Write the cleaned data to CSV.
+3. Join the airport lookup on origin and destination IDs. Drop columns with more than 50% missing values in every month. Review ten measures using IQR fences, retain valid extreme observations and write 24 fields to monthly CSV partitions.
 4. Run the same Spark SQL query by month, local departure hour, airport, and carrier. Plot the rates with Plotly and show the flight counts used to interpret them.
 
 ## Performance benchmark
@@ -64,20 +67,20 @@ Use one task for all four implementations. Group eligible departures by origin a
 | Engine | Implementation |
 | --- | --- |
 | Pandas | Read a byte-identical local copy of the CSV and aggregate with `groupby`. |
-| Hadoop Streaming MapReduce | Read the CSV from HDFS. Use `scripts/mapper.py` to emit count pairs and `scripts/reducer.py` to sum them by key. Use the same addition for the combiner. |
+| Hadoop Streaming MapReduce | Read the CSV from HDFS. Use `scripts/mapper.py` to emit total, delayed and on-time counts and `scripts/reducer.py` to sum them by key. Use the same addition for the combiner. |
 | PySpark RDDs | Read the CSV from HDFS and aggregate pairs with `reduceByKey`. |
 | PySpark DataFrames | Read the CSV from HDFS and aggregate with `groupBy` and `agg`. Use Spark SQL for an equivalent query if needed. |
 
-All four engines write headerless CSV rows in the same order of fields: airport ID, scheduled hour, departures, delayed departures.
+All four engines write headerless CSV rows in the same order of fields: airport ID, scheduled hour, departures, delayed departures, on-time departures.
 
-Time January alone and January through March. Run each input twice and rotate the engine order in the second trial. Warm each engine's input before timing. The timer starts when the process launches and ends when the process returns with its output written. Compare both counts for every airport and hour before reporting the times. [Hadoop Streaming](https://hadoop.apache.org/docs/r3.5.0/hadoop-streaming/HadoopStreaming.html)
+Time 100K, 500K, 1M, and the full clean input once each: four sizes and four engines, 16 runs. Verify the local and HDFS input hashes before timing. The timer starts immediately before the engine runs and ends when its output is written. Compare all three counts per airport and hour across all four engines and all four sizes before reporting the times. [Hadoop Streaming](https://hadoop.apache.org/docs/r3.5.0/hadoop-streaming/HadoopStreaming.html)
 
 ## Machine learning with MLlib
 
 1. Define `ArrDel15` as the binary label for completed, non-diverted flights with a valid arrival label. Predict at wheels-off using features available by that point.
-2. Use carrier, airport IDs, flight day, scheduled times, distance, scheduled elapsed time, `DepDelay`, and `TaxiOut`. Build the feature pipeline with `StringIndexer`, `OneHotEncoder`, and `VectorAssembler`.
-3. Compare MLlib's `LogisticRegression` and `GBTClassifier`. Use `DepDelay >= 15` as the baseline.
-4. Fit preprocessing and models on January–February data. Use March for validation and threshold selection. Evaluate on the April holdout. Use accuracy, macro-F1, delayed-class precision and recall, and a confusion matrix. Compute macro-F1 from the per-class F1 scores.
+2. Use carrier, airport IDs, weekday, scheduled times, distance, scheduled elapsed time, `DepDelay`, and `TaxiOut`. Build the feature pipeline with `StringIndexer`, `OneHotEncoder`, `StandardScaler`, and `VectorAssembler`.
+3. Compare PySpark MLlib's `LogisticRegression` and `GBTClassifier` (Spark GBT) with `SparkXGBClassifier` (XGBoost), and `LGBMClassifier` (LightGBM) with light parameter tuning: `TrainValidationSplit` for logistic regression and XGBoost, `GridSearchCV` for LightGBM, and fixed 10 iterations at depth 4 for Spark GBT, all with unweighted default class settings.
+4. Fit preprocessing and models on January–March data and evaluate on the April holdout using accuracy, delayed-class precision, recall, F1, macro-F1, ROC-AUC, confusion matrices, and ROC curves.
 5. Call `spark.stop()` after Spark work is complete.
 
 [Spark MLlib classification guide](https://spark.apache.org/docs/4.3.0/ml-classification-regression.html)
@@ -90,7 +93,7 @@ Allow only features known at wheels-off, including `DepDelay` and `TaxiOut`. Kee
 
 ### Temporal split
 
-Check that the `FlightDate` ranges do not overlap and record each split's row count. Train on January and February 2024, validate and choose thresholds in March, and score April after freezing the pipeline and thresholds. [Time-ordered validation](https://scikit-learn.org/stable/modules/generated/sklearn.model_selection.TimeSeriesSplit.html)
+Keep training and holdout months disjoint and record each split's row count. Train and tune hyperparameters on January through March 2024 (`Month` 1, 2, 3), and score the April holdout (`Month` 4) after freezing the preprocessing pipeline and tuned estimators. [Time-ordered validation](https://scikit-learn.org/stable/modules/generated/sklearn.model_selection.TimeSeriesSplit.html)
 
 ### Data quality
 
@@ -102,7 +105,7 @@ Use scheduled flights as the denominator for cancellation rates and eligible fli
 
 ### Hadoop Streaming keys
 
-Verify that two hours at the same airport produce two distinct keys. Streaming splits mapper output at the first tab by default. The combiner sums both counts and preserves that format. The reducer and Hadoop's output separator produce four comma-separated fields in the final file. [Hadoop Streaming](https://hadoop.apache.org/docs/r3.5.0/hadoop-streaming/HadoopStreaming.html)
+Verify that two hours at the same airport produce two distinct keys. Streaming splits mapper output at the first tab by default. The combiner sums all three counts and preserves that format. The reducer and Hadoop's output separator produce five comma-separated fields in the final file. [Hadoop Streaming](https://hadoop.apache.org/docs/r3.5.0/hadoop-streaming/HadoopStreaming.html)
 
 ### Resource constraints
 
@@ -110,12 +113,12 @@ Hadoop, Spark, and Python share the Windows host's memory. Check free disk for s
 
 ### Reproducibility
 
-Use `.\dev.ps1 doctor` for the runtime versions and cluster health. Each run keeps the HDFS paths and BTS checksums in `run.csv`. Each notebook gets a fresh kernel and saves its results below the code that produced them. `terminal.log` records the steps and summaries. The notebook `.log` files and the benchmark `run.log` files retain the engine diagnostics. [Spark on YARN](https://spark.apache.org/docs/4.3.0/running-on-yarn.html) · [Faculty project brief](./BDAFinal_Project.pdf)
+Use `.\dev.ps1 doctor` for the runtime versions and cluster health. Each run keeps the HDFS paths and BTS checksums in `run.csv`. Each notebook gets a fresh kernel and saves its results below the code that produced them. `terminal.log` records the steps and summaries. The notebook `.log` files and the benchmark `hadoop_streaming.log` files retain the engine diagnostics. [Spark configuration](https://spark.apache.org/docs/4.3.0/configuration.html) · [Faculty project brief](./BDAFinal_Project.pdf)
 
 ### HDFS data consistency
 
-Confirm the HDFS URI and YARN application for each distributed run. Check staged file names and row counts by month. Compute SHA-256 on the bytes from `hdfs dfs -cat` and match it to the local benchmark CSV. Use a fresh output path per run and read it after the job succeeds. [Hadoop filesystem shell](https://hadoop.apache.org/docs/r3.5.0/hadoop-project-dist/hadoop-common/FileSystemShell.html) · [Hadoop output paths](https://hadoop.apache.org/docs/current/api/org/apache/hadoop/mapreduce/lib/output/FileOutputFormat.html)
+Confirm the HDFS URI and the job success marker for each benchmark run. Check staged file names and row counts by month. Compute SHA-256 on the bytes from `hdfs dfs -cat` and match it to the local benchmark CSV. Use a fresh output path per run and read it after the job succeeds. [Hadoop filesystem shell](https://hadoop.apache.org/docs/r3.5.0/hadoop-project-dist/hadoop-common/FileSystemShell.html) · [Hadoop output paths](https://hadoop.apache.org/docs/current/api/org/apache/hadoop/mapreduce/lib/output/FileOutputFormat.html)
 
 ### ML evaluation
 
-Handle unseen carriers and airports with an unknown category. Verify that both models and the baseline score every eligible April flight exactly once. Report class counts, accuracy, delayed-flight precision and recall, and the confusion matrix. Compute macro-F1 as the mean of the two class F1 scores. Spark's `f1` weights classes by their frequency. [Spark category handling](https://spark.apache.org/docs/4.3.0/api/python/reference/api/pyspark.ml.feature.StringIndexer.html) · [Spark F1 implementation](https://raw.githubusercontent.com/apache/spark/master/mllib/src/main/scala/org/apache/spark/ml/evaluation/MulticlassClassificationEvaluator.scala)
+Handle unseen carriers and airports with an unknown category (`handleInvalid="keep"`). Verify that all four models score every eligible April flight (`576,915` rows). Report class counts, accuracy, delayed-flight precision, recall, F1, macro-F1, ROC-AUC, confusion matrices, and ROC curves. [Spark category handling](https://spark.apache.org/docs/4.3.0/api/python/reference/api/pyspark.ml.feature.StringIndexer.html)
