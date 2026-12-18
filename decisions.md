@@ -1,3 +1,15 @@
+phase_1 specs:
+Custom Header Validation	حذف
+Custom File Size Validation	حذف
+Custom Expected Row Count	حذف
+Python SHA-256	حذف
+HDFS Block Checksum Generation	استخدام آلية HDFS الأصلية
+HDFS Read-time Checksum Verification	التحقق من الملفات بعد الرفع
+
+
+
+
+
 # Phase 3 specifications — Distributed processing and performance comparison
 
 Compare equivalent aggregations using Pandas, Hadoop Streaming MapReduce, PySpark RDDs, and PySpark DataFrames. Use [the data and schema in Tech stack](tech_stack.md#phase-2--distributed-cleaning-and-exploratory-analysis) and the [faculty brief](BDAFinal_Project.pdf).

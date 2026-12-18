@@ -35,9 +35,16 @@ def hadoop_command(main, *arguments, extra_classpath=(), java_options=()):
 
 
 def hdfs_command(*arguments):
+    """Build the FsShell command line for hdfs dfs commands."""
     return hadoop_command("org.apache.hadoop.fs.FsShell", *arguments)
 
 
+def hdfs_fsck_command(*arguments):
+    """Build the DFSck command line for hdfs fsck."""
+    return hadoop_command("org.apache.hadoop.hdfs.tools.DFSck", *arguments)
+
+
+# Phase 3 benchmark input parity checks.
 def file_hash(path):
     with Path(path).open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
