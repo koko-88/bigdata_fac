@@ -136,9 +136,14 @@ $services = [ordered]@{
     nodemanager = 'org.apache.hadoop.yarn.server.nodemanager.NodeManager'
 }
 $runtime = Join-Path $PSScriptRoot 'runtime_logs'
-$logs = Join-Path $runtime 'hadoop'
+$logs = Join-Path $runtime 'runtime'
 $pidDir = $logs
-$hadoopData = Join-Path $runtime 'hadoop-data'
+$hadoopData = Join-Path $PSScriptRoot 'hdfs_storage'
+$sparkLocal = Join-Path $logs 'spark-local'
+$ipythonDir = Join-Path $logs 'ipython'
+$jupyterDir = Join-Path $logs 'jupyter'
+$matplotlibDir = Join-Path $logs 'matplotlib'
+$ruffCacheDir = Join-Path $logs 'ruff-cache'
 
 function Test-Jdk([string]$homePath) {
     if (-not $homePath -or -not (Test-Path -LiteralPath (Join-Path $homePath 'bin/javac.exe') -PathType Leaf)) {
@@ -231,8 +236,8 @@ function Write-ProjectHadoopConfig {
     })
     Write-HadoopSite 'hdfs-site.xml' ([ordered]@{
         'dfs.replication' = '1'
-        'dfs.namenode.name.dir' = ([uri](Join-Path $data 'dfs/name')).AbsoluteUri
-        'dfs.datanode.data.dir' = ([uri](Join-Path $data 'dfs/data')).AbsoluteUri
+        'dfs.namenode.name.dir' = ([uri](Join-Path $data 'name')).AbsoluteUri
+        'dfs.datanode.data.dir' = ([uri](Join-Path $data 'data')).AbsoluteUri
         'dfs.namenode.http-address' = '127.0.0.1:19870'
         'dfs.datanode.hostname' = '127.0.0.1'
         'dfs.datanode.address' = '127.0.0.1:19866'
@@ -266,7 +271,7 @@ function Set-ProjectHadoop([bool]$install) {
         throw 'Hadoop configuration is missing. Run .\dev.ps1 setup.'
     }
     $env:HADOOP_LOG_DIR = $logs
-    $env:SPARK_LOCAL_DIRS = Join-Path $runtime 'spark-local'
+    $env:SPARK_LOCAL_DIRS = $sparkLocal
     $env:YARN_LOG_DIR = $logs
     $env:HADOOP_COMMON_HOME = $env:HADOOP_HOME
     $env:HADOOP_HDFS_HOME = $env:HADOOP_HOME
@@ -312,10 +317,10 @@ function Invoke-Hadoop([string]$main, [string[]]$arguments, [int]$timeout = 0) {
         $diagnostics = $process.StandardError.ReadToEndAsync()
         if (-not $process.WaitForExit($timeout * 1000)) {
             $process.Kill($true)
-            throw "Hadoop $($arguments -join ' ') timed out."
+            throw "Hadoop $($main) $($arguments -join ' ') timed out."
         }
         if ($process.ExitCode -ne 0) {
-            throw "Hadoop $($arguments -join ' ') exited with code $($process.ExitCode). $($diagnostics.Result.Trim())"
+            throw "Hadoop $($main) $($arguments -join ' ') exited with code $($process.ExitCode). $($diagnostics.Result.Trim())"
         }
         $output.Result -split '\r?\n'
     } finally {
@@ -389,9 +394,9 @@ function Get-ClusterStatus([bool]$hdfsOnly = $false) {
 function Start-ProjectCluster([bool]$hdfsOnly) {
     if ($managed) {
         New-Item -ItemType Directory -Path $logs, $pidDir -Force | Out-Null
-        $metadata = Join-Path $hadoopData 'dfs/name/current/VERSION'
+        $metadata = Join-Path $hadoopData 'name/current/VERSION'
         if (-not (Test-Path -LiteralPath $metadata)) {
-            if (Test-Path -LiteralPath (Join-Path $hadoopData 'dfs/data/current')) {
+            if (Test-Path -LiteralPath (Join-Path $hadoopData 'data/current')) {
                 throw 'DataNode blocks exist without NameNode metadata. Restore the metadata before starting HDFS.'
             }
             $formatLog = Join-Path $logs 'namenode-format.log'
@@ -512,11 +517,11 @@ function Install-ProjectData {
 Push-Location -LiteralPath $PSScriptRoot
 try {
     $env:PYTHONUTF8 = '1'
-    $env:IPYTHONDIR = Join-Path $runtime 'ipython'
-    $env:JUPYTER_RUNTIME_DIR = Join-Path $runtime 'jupyter'
-    $env:MPLCONFIGDIR = Join-Path $runtime 'matplotlib'
+    $env:IPYTHONDIR = $ipythonDir
+    $env:JUPYTER_RUNTIME_DIR = $jupyterDir
+    $env:MPLCONFIGDIR = $matplotlibDir
     $env:PYTHONDONTWRITEBYTECODE = '1'
-    $env:RUFF_CACHE_DIR = Join-Path $runtime 'ruff-cache'
+    $env:RUFF_CACHE_DIR = $ruffCacheDir
     if ($Action -eq 'stop') {
         if ($managed) {
             foreach ($name in @('nodemanager', 'resourcemanager', 'datanode', 'namenode')) {

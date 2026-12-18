@@ -6,6 +6,7 @@
 /.dev/
 /data/
 /runtime_logs/
+/hdfs_storage/
 /flight-delay-submission.zip
 __pycache__/
 .ipynb_checkpoints/

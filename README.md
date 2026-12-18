@@ -32,4 +32,4 @@
 | [مقارنة الأداء](notebooks/03_performance_benchmark.ipynb) | يقارن Pandas وHadoop MapReduce وSpark RDDs وSpark DataFrames على نفس الداتا. |
 | [التنبؤ بتأخّر الوصول](notebooks/04_machine_learning.ipynb) | يقارن Logistic Regression وDecision Tree على أيام اختبار منفصلة موزّعة على الـ12 شهر. |
 
-`runtime_logs/<run-id>/` فيه نسخ النوتبوكس المنفّذة بكل مخرجاتها، و`terminal.log`، و`run.csv` اللي بيربط مسارات HDFS، ونتايج المقارنة. التشغيل من الـIDE بيستخدم `runtime_logs/run.csv`. لو هتمسح فولدر `runtime_logs` كله، اقفل الـkernels وشغّل `.\dev.ps1 stop` الأول. الفولدر فيه بيانات HDFS المحلية والمراحل هتعيد إنتاجها من `data/2018.csv`.
+`runtime_logs/<run-id>/` فيه نسخ النوتبوكس المنفّذة بكل مخرجاتها، و`terminal.log`، و`run.csv` اللي بيربط مسارات HDFS، ونتايج المقارنة. التشغيل من الـIDE بيستخدم `runtime_logs/run.csv`. كل لوجات الـruntime وكاشاته في فولدر واحد `runtime_logs/runtime/`، وبيانات HDFS المحلية (NameNode في `hdfs_storage/name/` وDataNode blocks في `hdfs_storage/data/`) في فولدر `hdfs_storage/`. لو هتمسح فولدر `runtime_logs` كله، اقفل الـkernels وشغّل `.\dev.ps1 stop` الأول. المراحل هتعيد إنتاج الداتا في HDFS من `data/2018.csv`.
