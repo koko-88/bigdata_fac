@@ -3,10 +3,10 @@ param([string]$Action = 'setup')
 $ErrorActionPreference = 'Stop'
 
 if ($Action -in @('help', '-h', '--help', '-?')) {
-    Write-Host 'Usage: .\dev.ps1 [hdfs | hadoop | python | setup | doctor | run]'
+    Write-Host 'Usage: .\dev.ps1 [hdfs | hadoop | python | setup | doctor | run | test | stop]'
     return
 }
-if ($Action -notin @('hdfs', 'hadoop', 'python', 'setup', 'doctor', 'run')) {
+if ($Action -notin @('hdfs', 'hadoop', 'python', 'setup', 'doctor', 'run', 'test', 'stop')) {
     throw "Unknown command '$Action'. Run .\dev.ps1 --help."
 }
 if ($env:OS -ne 'Windows_NT' -or
@@ -121,14 +121,13 @@ if ($PSVersionTable.PSVersion -lt [version]'7.2') {
 
 $venv = Join-Path $PSScriptRoot '.venv'
 $python = Join-Path $venv 'Scripts/python.exe'
-$scripts = Join-Path $PSScriptRoot 'scripts'
 $hadoopVersion = '3.5.0'
 $pysparkVersion = '4.3.0'
 $managed = -not $env:HADOOP_CONF_DIR -or $env:HADOOP_CONF_DIR -eq (Join-Path $state "hadoop-$hadoopVersion/etc/hadoop")
 $packages = @(
     "pyspark[ml]==$pysparkVersion", 'pandas==2.3.3', 'plotly==6.6.0', 'seaborn==0.13.2',
     'matplotlib==3.10.8', 'nbclient==0.11.0', 'ipykernel==7.4.0', 'pyarrow==23.0.1',
-    'scikit-learn==1.10.0', 'xgboost==3.4.1', 'lightgbm==4.7.0'
+    'scikit-learn==1.10.0', 'ruff==0.17.8', 'pytest==9.2.0'
 )
 $services = [ordered]@{
     namenode = 'org.apache.hadoop.hdfs.server.namenode.NameNode'
@@ -136,8 +135,10 @@ $services = [ordered]@{
     resourcemanager = 'org.apache.hadoop.yarn.server.resourcemanager.ResourceManager'
     nodemanager = 'org.apache.hadoop.yarn.server.nodemanager.NodeManager'
 }
-$logs = Join-Path $state 'logs'
-$pidDir = Join-Path $state 'pids'
+$runtime = Join-Path $PSScriptRoot 'runtime_logs'
+$logs = Join-Path $runtime 'hadoop'
+$pidDir = $logs
+$hadoopData = Join-Path $runtime 'hadoop-data'
 
 function Test-Jdk([string]$homePath) {
     if (-not $homePath -or -not (Test-Path -LiteralPath (Join-Path $homePath 'bin/javac.exe') -PathType Leaf)) {
@@ -223,7 +224,7 @@ function Write-HadoopSite([string]$name, [System.Collections.IDictionary]$settin
 }
 
 function Write-ProjectHadoopConfig {
-    $data = Join-Path $state 'data'
+    $data = $hadoopData
     Write-HadoopSite 'core-site.xml' ([ordered]@{
         'fs.defaultFS' = 'hdfs://127.0.0.1:19000'
         'hadoop.tmp.dir' = $data.Replace('\', '/')
@@ -237,6 +238,9 @@ function Write-ProjectHadoopConfig {
         'dfs.datanode.address' = '127.0.0.1:19866'
         'dfs.datanode.http.address' = '127.0.0.1:19864'
         'dfs.datanode.ipc.address' = '127.0.0.1:19867'
+    })
+    Write-HadoopSite 'mapred-site.xml' ([ordered]@{
+        'mapreduce.cluster.local.dir' = (Join-Path $data 'mapred/local').Replace('\', '/')
     })
     Write-HadoopSite 'yarn-site.xml' ([ordered]@{
         'yarn.resourcemanager.hostname' = '127.0.0.1'
@@ -262,6 +266,7 @@ function Set-ProjectHadoop([bool]$install) {
         throw 'Hadoop configuration is missing. Run .\dev.ps1 setup.'
     }
     $env:HADOOP_LOG_DIR = $logs
+    $env:SPARK_LOCAL_DIRS = Join-Path $runtime 'spark-local'
     $env:YARN_LOG_DIR = $logs
     $env:HADOOP_COMMON_HOME = $env:HADOOP_HOME
     $env:HADOOP_HDFS_HOME = $env:HADOOP_HOME
@@ -384,9 +389,9 @@ function Get-ClusterStatus([bool]$hdfsOnly = $false) {
 function Start-ProjectCluster([bool]$hdfsOnly) {
     if ($managed) {
         New-Item -ItemType Directory -Path $logs, $pidDir -Force | Out-Null
-        $metadata = Join-Path $state 'data/dfs/name/current/VERSION'
+        $metadata = Join-Path $hadoopData 'dfs/name/current/VERSION'
         if (-not (Test-Path -LiteralPath $metadata)) {
-            if (Test-Path -LiteralPath (Join-Path $state 'data/dfs/data/current')) {
+            if (Test-Path -LiteralPath (Join-Path $hadoopData 'dfs/data/current')) {
                 throw 'DataNode blocks exist without NameNode metadata. Restore the metadata before starting HDFS.'
             }
             $formatLog = Join-Path $logs 'namenode-format.log'
@@ -429,39 +434,9 @@ function Test-ProjectPackages {
     return $LASTEXITCODE -eq 0
 }
 
-function Register-ProjectScripts {
-    $previous = $env:BIGDATA_SCRIPTS_DIR
-    try {
-        $env:BIGDATA_SCRIPTS_DIR = $scripts
-        Invoke-Checked $python @('-c', @'
-import os, sysconfig
-from pathlib import Path
-site = Path(sysconfig.get_path("purelib"))
-scripts = ascii(os.environ["BIGDATA_SCRIPTS_DIR"])
-site.joinpath("bigdata_fac.pth").write_text(f"import sys; sys.path.append({scripts})\n", encoding="ascii")
-site.joinpath("pipeline.py").write_text(
-    "import importlib.util, sys\n"
-    "from pathlib import Path\n"
-    "_source = Path(__file__).resolve().parents[3] / \"scripts\" / \"pipeline.py\"\n"
-    "if not _source.is_file():\n"
-    "    raise ModuleNotFoundError(f\"No module named 'pipeline' ({_source})\")\n"
-    "_spec = importlib.util.spec_from_file_location(__name__, _source)\n"
-    "if _spec is None or _spec.loader is None:\n"
-    "    raise ModuleNotFoundError(f\"No module named 'pipeline' ({_source})\")\n"
-    "_module = importlib.util.module_from_spec(_spec)\n"
-    "sys.modules[__name__] = _module\n"
-    "_spec.loader.exec_module(_module)\n",
-    encoding="ascii",
-)
-'@)
-    } finally {
-        if ($null -eq $previous) { Remove-Item Env:BIGDATA_SCRIPTS_DIR } else { $env:BIGDATA_SCRIPTS_DIR = $previous }
-    }
-}
-
 function Check-ProjectPython {
     if (-not (Test-Path -LiteralPath $python -PathType Leaf)) { throw 'Run .\dev.ps1 python first.' }
-    Invoke-Checked $python @('-c', 'from pipeline import require_project_kernel; require_project_kernel()')
+    Invoke-Checked $python @('-c', 'import sys; sys.exit(sys.version_info[:2] != (3, 12))')
     Invoke-Checked $python @('--version')
 }
 
@@ -469,7 +444,6 @@ function Install-ProjectPython {
     if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
         Invoke-Checked (Find-Python312) @('-m', 'venv', $venv)
     }
-    Register-ProjectScripts
     Check-ProjectPython
     if (-not (Test-ProjectPackages)) {
         $requirements = $packages.Clone()
@@ -484,7 +458,7 @@ function Install-ProjectPython {
     }
     Invoke-Checked $python @('-m', 'pip', 'check')
     $kernel = @('-m', 'ipykernel', 'install', '--sys-prefix', '--name', 'bigdata-fac', '--display-name', 'Python 3.12 (bigdata_fac)')
-    foreach ($name in @('PYTHONPATH', 'PYTHONUTF8', 'IPYTHONDIR', 'JAVA_HOME', 'HADOOP_HOME', 'HADOOP_CONF_DIR', 'HADOOP_COMMON_HOME',
+    foreach ($name in @('PYTHONUTF8', 'IPYTHONDIR', 'HADOOP_LOG_DIR', 'SPARK_LOCAL_DIRS', 'JAVA_HOME', 'HADOOP_HOME', 'HADOOP_CONF_DIR', 'HADOOP_COMMON_HOME',
             'HADOOP_HDFS_HOME', 'HADOOP_YARN_HOME', 'HADOOP_MAPRED_HOME', 'BIGDATA_HADOOP_CLASSPATH', 'PATH')) {
         $value = [Environment]::GetEnvironmentVariable($name)
         if ($value) { $kernel += @('--env', $name, $value) }
@@ -494,91 +468,67 @@ function Install-ProjectPython {
 
 function Install-ProjectData {
     $data = (New-Item -ItemType Directory -Path (Join-Path $PSScriptRoot 'data') -Force).FullName
-    $snapshot = 'https://huggingface.co/datasets/rwcitek/bts/resolve/dbf1bb7767a240dd8b8306200abea09abe1d3b46'
-    $inputs = @(
+    $flight = Join-Path $data '2018.csv'
+    $flightHash = 'ae2bcf1fb4e6dfcc096c87f0ba0b1644ae7ed087ec3e9305854b834e1776acbc'
+    if (-not (Test-Path -LiteralPath $flight -PathType Leaf)) {
+        $zip = Join-Path $data '2018.csv.zip'
+        if (Test-Path -LiteralPath $zip -PathType Leaf) {
+            Write-Host 'Extracting 2018.csv.zip'
+            Expand-Archive -LiteralPath $zip -DestinationPath $data -Force
+        }
+    }
+    if (-not (Test-Path -LiteralPath $flight -PathType Leaf)) {
+        throw "Missing $flight. Download 2018.csv from https://www.kaggle.com/datasets/yuanyuwendymu/airline-delay-and-cancellation-data-2009-2018?select=2018.csv and place it in the data folder."
+    }
+    if ((Get-FileHash -LiteralPath $flight -Algorithm SHA256).Hash -ne $flightHash) {
+        throw "Checksum mismatch for $flight."
+    }
+    $lookups = @(
         @{
-            Name = '4cf1d186-3fdc-44fd-8021-ea877f7ef27c'
-            Archive = '04a0bc38ed8c079ea71b815f991e22047798365bf1e5a49bb1d50cfa81ee0886'
-            Csv = 'c15f7a34d472cac9aa0b8f3cba4f3d27f63e0d4c84c265f8fdfd676fad3e2609'
+            Name = 'L_AIRPORT.csv'
+            Url = 'https://www.transtats.bts.gov/Download_Lookup.asp?Y11x72=Y_NVecbeg'
+            Sha = '6af6a9a3c74ac810a680f8810bee27da837b125790dc5c7aab701c1b927b2b3a'
         }
         @{
-            Name = '3606b560-643b-4ab1-9e38-c4e07e2d1a0a'
-            Archive = '25fa0f892507093fcc239106a832a315c0725f23b6464e6ac5d06d5166dfe210'
-            Csv = '5775ed2911209e67fe663d813c58edd4f03b769161a914ef579691223524df72'
-        }
-        @{
-            Name = '31c6c55f-01bb-4ee1-a86d-9b9986049a90'
-            Archive = '715efceab6de3560434756bf398e95faedd44628ff3b2bdca33bfdae20d30d0b'
-            Csv = '2e0336e0fdfa54c873c8d05223a9ff517e06d6d8ec626864182992434034df95'
-        }
-        @{
-            Name = '1528ef3c-060c-4aa4-ac4b-19920a261b0b'
-            Archive = 'c9092d538ef99f24f5fc22a8736a70dfef7f321233be7db35b4910ca45930e1a'
-            Csv = '34b5a23739a4961a127f50bf388f1bc753c31f4bcf2974ffb46f32809d88a37b'
+            Name = 'L_UNIQUE_CARRIERS.csv'
+            Url = 'https://www.transtats.bts.gov/Download_Lookup.asp?Y11x72=Y_haVdhR_PNeeVRef'
+            Sha = 'df81c49b813e1483430b86ab4e3ed81de6893164b6272987b759ac7c5147c8cb'
         }
     )
-    for ($month = 1; $month -le $inputs.Count; $month++) {
-        $monthInput = $inputs[$month - 1]
-        $csvName = "On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_2024_${month}.csv"
-        $destination = Join-Path $data $csvName
-        if (Test-Path -LiteralPath $destination -PathType Leaf) { continue }
-        $archiveName = 'bts-2024-{0:00}.parquet' -f $month
-        $archive = Get-Archive $archiveName "$snapshot/BTS/Year=2024/Month=$month/$($monthInput.Name).parquet" SHA256 $monthInput.Archive
-        $stage = (New-Item -ItemType Directory -Path (Join-Path $state "install-$([guid]::NewGuid())")).FullName
-        try {
-            $stagedCsv = Join-Path $stage $csvName
-            Write-Host "Preparing $csvName"
-            Invoke-Checked $python @('-c', @'
-from pathlib import Path
-import sys
-
-from pyarrow.parquet import ParquetFile
-from pipeline import HEADER
-
-source, output, month = sys.argv[1:]
-with Path(output).open("w", encoding="utf-8", newline="") as target:
-    for index, batch in enumerate(ParquetFile(source).iter_batches(batch_size=65536)):
-        rows = batch.to_pandas(integer_object_nulls=True).rename(columns={"column109": ""})
-        rows.insert(0, "Year", 2024)
-        rows.insert(2, "Month", int(month))
-        rows.loc[:, HEADER].to_csv(target, index=False, header=index == 0, lineterminator="\n")
-'@, $archive, $stagedCsv, [string]$month)
-            if ((Get-FileHash -LiteralPath $stagedCsv -Algorithm SHA256).Hash -ne $monthInput.Csv) {
-                throw "The prepared CSV differs from the verified snapshot: $csvName."
+    foreach ($item in $lookups) {
+        $destination = Join-Path $data $item.Name
+        if (Test-Path -LiteralPath $destination -PathType Leaf) {
+            if ((Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash -ne $item.Sha) {
+                throw "Checksum mismatch for $destination."
             }
-            [IO.File]::Move($stagedCsv, $destination)
-        } finally {
-            Remove-StagingDirectory $stage
+            continue
         }
+        $archive = Get-Archive $item.Name $item.Url SHA256 $item.Sha
+        Copy-Item -LiteralPath $archive -Destination $destination
     }
-
-    $lookup = Join-Path $data 'L_AIrport_ID.csv'
-    if (-not (Test-Path -LiteralPath $lookup -PathType Leaf)) {
-        $url = 'https://raw.githubusercontent.com/mhammadhasan123s/bts-flight-delay-analysis/079839eb26a6737c55bbc38119c12f11c1d7e5ca/data/lookup/L_AIRPORT_ID.csv'
-        $archive = Get-Archive 'BTS-L_Airport_ID.csv' $url SHA256 'd97ddaba4373992933eed9b6b8b0def077095d91629f1fd0cf85f546d45ed443'
-        $stage = (New-Item -ItemType Directory -Path (Join-Path $state "install-$([guid]::NewGuid())")).FullName
-        try {
-            $utf8Lookup = Join-Path $stage 'L_AIrport_ID.csv'
-            [Text.Encoding]::RegisterProvider([Text.CodePagesEncodingProvider]::Instance)
-            $content = [IO.File]::ReadAllText($archive, [Text.Encoding]::GetEncoding(1252))
-            [IO.File]::WriteAllText($utf8Lookup, $content.Replace("`r`n", "`n"), [Text.UTF8Encoding]::new($false))
-            if ((Get-FileHash -LiteralPath $utf8Lookup -Algorithm SHA256).Hash -ne
-                'f9d54965c76b7dd07baa46a58f90d0fc618eab6f72a0d03fe9216e3b83859885') {
-                throw 'The prepared airport lookup differs from the verified snapshot.'
-            }
-            [IO.File]::Move($utf8Lookup, $lookup)
-        } finally {
-            Remove-StagingDirectory $stage
-        }
-    }
-    Write-Host 'Local BTS inputs are ready.'
+    Write-Host 'Local 2018 inputs are ready.'
 }
 
 Push-Location -LiteralPath $PSScriptRoot
 try {
-    $env:PYTHONPATH = $scripts
     $env:PYTHONUTF8 = '1'
-    $env:IPYTHONDIR = Join-Path $state 'ipython'
+    $env:IPYTHONDIR = Join-Path $runtime 'ipython'
+    $env:JUPYTER_RUNTIME_DIR = Join-Path $runtime 'jupyter'
+    $env:MPLCONFIGDIR = Join-Path $runtime 'matplotlib'
+    $env:PYTHONDONTWRITEBYTECODE = '1'
+    $env:RUFF_CACHE_DIR = Join-Path $runtime 'ruff-cache'
+    if ($Action -eq 'stop') {
+        if ($managed) {
+            foreach ($name in @('nodemanager', 'resourcemanager', 'datanode', 'namenode')) {
+                if (Test-HadoopDaemon $name) {
+                    $record = Get-Content -LiteralPath (Join-Path $pidDir "$name.json") -Raw | ConvertFrom-Json
+                    Stop-Process -Id $record.id
+                    Wait-Process -Id $record.id -Timeout 15 -ErrorAction SilentlyContinue
+                }
+            }
+        }
+        return
+    }
     if ($Action -eq 'doctor') {
         Set-ProjectJava $false
         Set-ProjectHadoop $false
@@ -594,15 +544,22 @@ try {
         $replicas = Invoke-Hadoop $config @('-confKey', 'dfs.replication')
         if ($uri -notlike 'hdfs://*' -or $replicas -ne '1') { throw 'Expected HDFS with one replica.' }
         Write-Host "HDFS $uri, replication $replicas"
-        Get-ClusterStatus
-        Invoke-Checked $python @('-c', 'from pipeline import hdfs_root; print(f"Project input root {hdfs_root()}")')
+        Get-ClusterStatus $true
         return
     }
 
-    if ($managed -and $Action -in @('hadoop', 'setup', 'run') -and
+    if ($Action -eq 'test') {
+        Check-ProjectPython
+        Invoke-Checked $python @('-m', 'ruff', 'check', 'scripts', 'notebooks', 'tests')
+        Invoke-Checked $python @('-m', 'ruff', 'format', '--check', 'scripts', 'notebooks', 'tests')
+        Invoke-Checked $python @('-m', 'pytest', '-p', 'no:cacheprovider', 'tests')
+        return
+    }
+
+    if ($managed -and $Action -eq 'hadoop' -and
         -not (Test-HadoopDaemon 'nodemanager') -and -not (Test-SymbolicLinkPrivilege)) {
         Start-HadoopAsAdministrator
-        if ($Action -eq 'hadoop') { return }
+        return
     }
 
     New-Item -ItemType Directory -Path $state -Force | Out-Null
@@ -620,7 +577,7 @@ try {
         }
         if ($Action -notin @('hdfs', 'hadoop')) { Install-ProjectPython }
         if ($Action -in @('setup', 'run')) { Install-ProjectData }
-        if ($Action -ne 'python') { Start-ProjectCluster ($Action -eq 'hdfs') }
+        if ($Action -ne 'python') { Start-ProjectCluster ($Action -ne 'hadoop') }
     } finally {
         $lock.Dispose()
     }
@@ -629,14 +586,55 @@ try {
         Write-Host 'Setup complete. Open notebook 1 and select the Python 3.12 (bigdata_fac) kernel.'
     } elseif ($Action -eq 'run') {
         $runId = [DateTime]::UtcNow.ToString("yyyyMMdd'T'HHmmss") + '-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
-        $resultPath = (New-Item -ItemType Directory -Path (Join-Path $PSScriptRoot "results/$runId") -Force).FullName
-        $oldResults = $env:BIGDATA_RESULTS_DIR
+        $runDir = (New-Item -ItemType Directory -Path (Join-Path $runtime $runId)).FullName
+        $previousRun = $env:BIGDATA_RUN_DIR
         try {
-            $env:BIGDATA_RESULTS_DIR = $resultPath
-            & $python -u -m pipeline notebooks 2>&1 | Tee-Object -FilePath (Join-Path $resultPath 'terminal.log')
-            if ($LASTEXITCODE -ne 0) { throw "Notebook run failed. See $resultPath." }
+            $env:BIGDATA_RUN_DIR = $runDir
+            $runNotebooks = @'
+import os
+from pathlib import Path
+
+import nbformat
+from nbclient import NotebookClient
+
+run_dir = Path(os.environ["BIGDATA_RUN_DIR"])
+names = (
+    "01_data_ingestion.ipynb",
+    "02_data_processing_eda.ipynb",
+    "03_performance_benchmark.ipynb",
+    "04_machine_learning.ipynb",
+)
+print(f"Run directory: {run_dir}", flush=True)
+for name in names:
+    print(f"Running {name}", flush=True)
+    notebook = nbformat.read(Path("notebooks") / name, as_version=4)
+    for cell in notebook.cells:
+        if cell.cell_type == "code":
+            cell.outputs = []
+            cell.execution_count = None
+
+    def log_cell(cell, cell_index, **_):
+        if cell.cell_type == "code":
+            print(f"  Cell {cell_index + 1}", flush=True)
+
+    def log_outputs(cell, **_):
+        for output in cell.get("outputs", []):
+            if output.output_type == "stream":
+                print(output.text, end="", flush=True)
+
+    try:
+        NotebookClient(
+            notebook, kernel_name="bigdata-fac", timeout=3600,
+            on_cell_start=log_cell, on_cell_executed=log_outputs,
+        ).execute(cwd=str(Path.cwd()))
+    finally:
+        nbformat.write(notebook, run_dir / name)
+    print(f"Completed {name}", flush=True)
+'@
+            $runNotebooks | & $python -u - 2>&1 | Tee-Object -FilePath (Join-Path $runDir 'terminal.log')
+            if ($LASTEXITCODE -ne 0) { throw "Notebook run failed. See $runDir." }
         } finally {
-            $env:BIGDATA_RESULTS_DIR = $oldResults
+            $env:BIGDATA_RUN_DIR = $previousRun
         }
     }
 } finally {

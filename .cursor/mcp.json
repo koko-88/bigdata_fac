@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "concord": {
+      "command": "concord-mcp",
+      "env": {
+        "CONCORD_AGENT_KIND": "cursor",
+        "CONCORD_REPO_ROOT": "C:\\Users\\kerol\\Desktop\\fac_projects\\bigdata_fac"
+      }
+    }
+  }
+}
