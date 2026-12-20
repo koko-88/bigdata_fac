@@ -15,9 +15,10 @@
 .\dev.ps1 doctor
 .\dev.ps1 test
 .\dev.ps1 run
+.\dev.ps1 2
 ```
 
-`test` بيشغّل Ruff للـlint والتنسيق وpytest لاختبارات الـmapper والـcombiner والـreducer. `run` بيشغّل كل خلية في الأربع نوتبوكس بالترتيب ويوقف عند أول خطأ. لو هتستخدم الـIDE، اختار kernel `Python 3.12 (bigdata_fac)` واعمل **Run All** لكل نوتبوك بالترتيب.
+`test` بيشغّل Ruff للـlint والتنسيق وpytest لاختبارات الـmapper والـcombiner والـreducer. `run` بيشغّل كل خلية في الأربع نوتبوكس بالترتيب ويوقف عند أول خطأ. `.\dev.ps1 2` (أو `1` أو `3` أو `4`) بيشغّل النوتبوك دي بس في مكانها ويحفظ الـoutputs، وبيهيّئ الـenvironment ويشغّل HDFS لو مش شغال. لو هتستخدم الـIDE، اختار kernel `Python 3.12 (bigdata_fac)` واعمل **Run All** لكل نوتبوك بالترتيب.
 
 `scripts/mapper.py` و`scripts/reducer.py` هما Hadoop Streaming jobs بتاعة نوتبوك 03. و`scripts/runtime.py` فيه الإعداد المشترك اللي بتستدعيه النوتبوكس: مسارات المشروع، أوامر HDFS، وبدء Spark.
 
@@ -30,6 +31,6 @@
 | [تحميل الداتا](notebooks/01_data_ingestion.ipynb) | يقرأ `data/2018.csv` ويحفظه في HDFS ويسجل المسار وبصمة الملف. |
 | [تنظيف الداتا وتحليلها](notebooks/02_data_processing_eda.ipynb) | يفحص جودة الداتا بـPySpark ويحفظ الجدول النظيف ويطلع جداول Spark SQL ورسومات Plotly. |
 | [مقارنة الأداء](notebooks/03_performance_benchmark.ipynb) | يقارن Pandas وHadoop MapReduce وSpark RDDs وSpark DataFrames على نفس الداتا. |
-| [التنبؤ بتأخّر الوصول](notebooks/04_machine_learning.ipynb) | يقارن Logistic Regression وDecision Tree على أيام اختبار منفصلة موزّعة على الـ12 شهر. |
+| [التنبؤ بتأخّر الوصول](notebooks/04_machine_learning.ipynb) | يقارن Logistic Regression وLinear SVM على أيام اختبار منفصلة موزّعة على الـ12 شهر. |
 
 `runtime_logs/<run-id>/` فيه نسخ النوتبوكس المنفّذة بكل مخرجاتها، و`terminal.log`، و`run.csv` اللي بيربط مسارات HDFS، ونتايج المقارنة. التشغيل من الـIDE بيستخدم `runtime_logs/run.csv`. كل لوجات الـruntime وكاشاته في فولدر واحد `runtime_logs/runtime/`، وبيانات HDFS المحلية (NameNode في `hdfs_storage/name/` وDataNode blocks في `hdfs_storage/data/`) في فولدر `hdfs_storage/`. لو هتمسح فولدر `runtime_logs` كله، اقفل الـkernels وشغّل `.\dev.ps1 stop` الأول. المراحل هتعيد إنتاج الداتا في HDFS من `data/2018.csv`.

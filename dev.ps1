@@ -3,10 +3,10 @@ param([string]$Action = 'setup')
 $ErrorActionPreference = 'Stop'
 
 if ($Action -in @('help', '-h', '--help', '-?')) {
-    Write-Host 'Usage: .\dev.ps1 [hdfs | hadoop | python | setup | doctor | run | test | stop]'
+    Write-Host 'Usage: .\dev.ps1 [hdfs | hadoop | python | setup | doctor | run | 1 | 2 | 3 | 4 | test | stop]'
     return
 }
-if ($Action -notin @('hdfs', 'hadoop', 'python', 'setup', 'doctor', 'run', 'test', 'stop')) {
+if ($Action -notin @('hdfs', 'hadoop', 'python', 'setup', 'doctor', 'run', '1', '2', '3', '4', 'test', 'stop')) {
     throw "Unknown command '$Action'. Run .\dev.ps1 --help."
 }
 if ($env:OS -ne 'Windows_NT' -or
@@ -641,6 +641,48 @@ for name in names:
         } finally {
             $env:BIGDATA_RUN_DIR = $previousRun
         }
+    } elseif ($Action -in @('1', '2', '3', '4')) {
+        $singleNotebooks = @{
+            '1' = '01_data_ingestion.ipynb'
+            '2' = '02_data_processing_eda.ipynb'
+            '3' = '03_performance_benchmark.ipynb'
+            '4' = '04_machine_learning.ipynb'
+        }
+        $name = $singleNotebooks[$Action]
+        Write-Host "Running notebooks/$name"
+        $runOneNotebook = @'
+import sys
+from pathlib import Path
+
+import nbformat
+from nbclient import NotebookClient
+
+path = Path("notebooks") / sys.argv[1]
+notebook = nbformat.read(path, as_version=4)
+for cell in notebook.cells:
+    if cell.cell_type == "code":
+        cell.outputs = []
+        cell.execution_count = None
+
+def log_cell(cell, cell_index, **_):
+    if cell.cell_type == "code":
+        print(f"  Cell {cell_index + 1}", flush=True)
+
+def log_outputs(cell, **_):
+    for output in cell.get("outputs", []):
+        if output.output_type == "stream":
+            print(output.text, end="", flush=True)
+
+NotebookClient(
+    notebook, kernel_name="bigdata-fac", timeout=3600,
+    on_cell_start=log_cell, on_cell_executed=log_outputs,
+).execute(cwd=str(Path.cwd()))
+nbformat.write(notebook, path)
+print(f"Completed notebooks/{sys.argv[1]}", flush=True)
+'@
+        $logName = "notebook-$Action-$(Get-Date -Format 'yyyyMMdd-HHmmss').log"
+        $runOneNotebook | & $python -u - $name 2>&1 | Tee-Object -FilePath (Join-Path $logs $logName)
+        if ($LASTEXITCODE -ne 0) { throw "Notebook $name failed. See the terminal output above." }
     }
 } finally {
     Pop-Location
